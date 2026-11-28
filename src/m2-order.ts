@@ -1,17 +1,18 @@
 import type { M1Result } from "./m1-trigger.js";
 import { tickPriceRange } from "./price-grid.js";
 import { effectiveKind } from "./price-zones.js";
-import { blockingTargetObstacle, structureZones, zoneUsable } from "./research.js";
+import { blockingTargetObstacle, hourlyAtr, swingStructureZones, zoneUsable } from "./research.js";
 import type { Proposal, Snapshot, Style, TriggerInterval } from "./types.js";
 
-export const DETERMINISTIC_VERSION = "deterministic-m1-m2-v3";
-export const DETERMINISTIC_5M_VERSION = "deterministic-m1-m2-v3-5m";
+export const DETERMINISTIC_VERSION = "deterministic-m1-m2-v4-swing";
+export const DETERMINISTIC_5M_VERSION = "deterministic-m1-m2-v4-swing-5m";
 export const minimumM2RewardToRisk = 1.5;
 const thresholds = {
   referenceHalfWidthAtr: 0.15,
   stopBufferAtr: 0.15,
   minStopDistanceAtr: 0.5,
   maxRiskAtr: 2,
+  maxEntryZoneDistanceAtr: 1,
   minFirstTargetR: minimumM2RewardToRisk,
   maxTargetDistanceAtr: 6,
   maxTargets: 2,
@@ -26,7 +27,7 @@ export interface M2Order {
   riskReward: number;
   reasons: string[];
   keyFeatures: {
-    style: Style; asOf: number; markPrice: number; tickSize: number; atr15m: number; rvol20: number; triggerInterval: TriggerInterval;
+    style: Style; asOf: number; markPrice: number; tickSize: number; atr1h: number; rvol20: number; triggerInterval: TriggerInterval;
     entryZoneId: string; stopZoneId: string; worstEntryPrice: number; riskDistance: number;
   };
 }
@@ -40,25 +41,30 @@ export function generateM2Order(snapshot: Snapshot, m1Result: M1Result, style?: 
   const short = snapshot.frames.find(frame => frame.interval === "15m");
   const triggerFrame = snapshot.triggerFrame ?? short;
   const triggerInterval = snapshot.triggerFrame?.interval ?? "15m";
-  if (m1Result.triggered !== true || !direction || !signal.setup || !signal.zone || !short ||
+  if (m1Result.triggered !== true || !direction || !signal.setup || !short ||
     !triggerFrame || signal.asOf !== snapshot.asOf || (signal.triggerInterval ?? "15m") !== triggerInterval ||
     signal.lastCloseTime !== triggerFrame.lastCloseTime ||
     (style !== undefined && style !== signal.style)) return reject("M1 信号与本次行情快照不匹配，或缺少构建方案所需的方向、形态或关键区。");
-  const { atr14: atr } = short;
+  const atr = hourlyAtr(snapshot);
   const rvol20 = triggerFrame.volumePrice.at(-1)?.volumeRatio20;
   const { tickSize } = snapshot;
   const markPrice = snapshot.quote.price;
   if (!Number.isFinite(atr) || atr <= 0 || rvol20 == null || !Number.isFinite(rvol20) ||
     !Number.isFinite(markPrice) || markPrice <= 0 || !Number.isFinite(triggerFrame.close) || triggerFrame.close <= 0 ||
     !Number.isFinite(tickSize) || tickSize <= 0) {
-    return reject("缺少有效的 15 分钟 ATR、触发周期量比、标记价或价格步长。");
+    return reject("缺少有效的 1 小时 ATR、触发周期量比、标记价或价格步长。");
   }
 
   const long = direction === "long";
   const side = long ? 1 : -1;
-  const zones = structureZones(snapshot);
-  const zone = zones.find(item => item.id === signal.zone?.id);
-  if (!zone || !zoneUsable(zone) || effectiveKind(zone) !== (long ? "support" : "resistance")) return reject("M1 选中的关键区已失效或与开仓方向不符。");
+  const zones = swingStructureZones(snapshot);
+  const close = triggerFrame.close;
+  const distanceToZone = (zone: (typeof zones)[number]) => Math.max(zone.lower - close, close - zone.upper, 0);
+  const zone = zones.filter(item => zoneUsable(item) && effectiveKind(item) === (long ? "support" : "resistance") &&
+    (long ? close >= item.lower : close <= item.upper) && distanceToZone(item) <= thresholds.maxEntryZoneDistanceAtr * atr)
+    .sort((a, b) => distanceToZone(a) - distanceToZone(b) || (a.interval === "1h" ? 0 : 1) - (b.interval === "1h" ? 0 : 1) ||
+      b.touches - a.touches || a.id.localeCompare(b.id))[0];
+  if (!zone) return reject("触发时的收盘价附近没有有效的 1 小时或 4 小时入场关键区。");
   if (long ? markPrice < zone.lower : markPrice > zone.upper) {
     return reject(`标记价 ${priceText(markPrice)} 已${long ? `跌破支撑区下沿 ${priceText(zone.lower)}` : `涨破阻力区上沿 ${priceText(zone.upper)}`}。`);
   }
@@ -127,7 +133,7 @@ export function generateM2Order(snapshot: Snapshot, m1Result: M1Result, style?: 
   return {
     direction, entryRange, stopLoss, takeProfits, riskReward: first.rMultiple,
     reasons: ["m1_triggered", "entry_in_confirmed_zone", "stop_beyond_zone", "targets_at_confirmed_zones"],
-    keyFeatures: { style: signal.style, asOf: snapshot.asOf, markPrice, tickSize, atr15m: atr, rvol20, triggerInterval,
+    keyFeatures: { style: signal.style, asOf: snapshot.asOf, markPrice, tickSize, atr1h: atr, rvol20, triggerInterval,
       entryZoneId: zone.id, stopZoneId: zone.id, worstEntryPrice, riskDistance },
   };
 }
@@ -157,7 +163,7 @@ export function deterministicProposal(snapshot: Snapshot, trigger: M1Result, ord
   const title = direction === "long" ? "规则做多候选" : "规则做空候选";
   return {
     status: "candidate", direction, title,
-    summary: `${title}。M1 得分 ${trigger.score}，首个结构目标对应 ${order.riskReward.toFixed(2)}R。`,
+    summary: `${title}。M1 得分 ${trigger.score}，使用 1 小时 ATR 和 1 小时或 4 小时结构定价，首个目标对应 ${order.riskReward.toFixed(2)}R。`,
     entry: entryRange, stopLoss,
     targets: takeProfits.map(({ price, zoneId }) => ({ price, zoneId, reason: "对向确认区域的近端可用价位。" })),
     triggerConditions: [`M1 已使用 ${keyFeatures.triggerInterval} 收盘证据触发，入场前复核标记价格位于 ${entryRange.min}–${entryRange.max}。`],

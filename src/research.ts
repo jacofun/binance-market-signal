@@ -11,6 +11,7 @@ export function researchContext(snapshot: Snapshot) {
 }
 
 export const structureZones = (snapshot: Snapshot) => snapshot.frames.flatMap(f => f.zones);
+export const swingStructureZones = (snapshot: Snapshot) => snapshot.frames.filter(f => f.interval !== "15m").flatMap(f => f.zones);
 export const hourlyAtr = (snapshot: Snapshot) => snapshot.frames.find(f => f.interval === "1h")?.atr14 ?? 0;
 export const inside = (price: number, zone: PriceZone) => price >= zone.lower && price <= zone.upper;
 export const zoneUsable = (zone: PriceZone) => zone.status !== "broken";
@@ -37,9 +38,9 @@ export function blockingTargetObstacle(zones: PriceZone[], plan: TargetContext, 
     significantObstacle(obstacle) && !earlierTargets.some(earlier => inside(earlier.price, obstacle)));
 }
 
-export function assessResearch(snapshot: Snapshot, p: Proposal) {
+export function assessResearch(snapshot: Snapshot, p: Proposal, swing = false) {
   const context = researchContext(snapshot);
-  const zones = structureZones(snapshot);
+  const zones = swing ? swingStructureZones(snapshot) : structureZones(snapshot);
   const atr14 = hourlyAtr(snapshot);
   const direction = p.direction;
   const entry = p.entry && direction ? direction === "long" ? p.entry.max : p.entry.min : null;

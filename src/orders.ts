@@ -52,12 +52,12 @@ export function makeOrders(config: OrderConfig, store: OrderStore, exchange: Ord
       if (typeof option === "string") unavailable[kind] = option;
       else if ((kind === "market" || includePending) &&
         (executionAvailable ??= supportsExits(rules) && await execution.ready())) {
-        const draft = await storeOrderReference(store, config, "submission", { plan, option, quantity: config.quantity, expiresAt } satisfies ProtectedDraft);
+        const draft = await storeOrderReference(store, config, "submission", { plan, option, quantity: option.quantity, expiresAt } satisfies ProtectedDraft);
         options.push({ ...option, draft, ...(kind === "market" ? {} : { entryWaitingSeconds: pendingEntryMs / 1000 }) });
       } else options.push(option);
     }
     const enabled = options.some(option => !!option.draft);
-    return { mode: config.mode, symbol, analysisId: plan.id, direction: plan.direction, quantity: config.quantity, stop: plan.stop,
+    return { mode: config.mode, symbol, analysisId: plan.id, direction: plan.direction, quantity: options[0]?.quantity ?? "0", stop: plan.stop,
       target: plan.target, riskCap: config.maxRisk, markPrice: quote.mark, expiresAt, options, unavailable, submission: enabled ? { state: "enabled" as const } :
         { state: "blocked" as const, reason: executionAvailable === false
           ? "执行开关、保护恢复任务或交易所条件单尚未就绪，当前仅可预览。" : "本次研究暂无可提交的方案。" } };

@@ -41,7 +41,7 @@ export async function analyze(config: Config, provider: MarketDataProvider, symb
   }
   const modelEnd = now();
   onStage("proposal_validation");
-  const { proposal: p, decision: validatedDecision } = evaluateProposal(result.proposal, snapshot);
+  const { proposal: p, decision: validatedDecision } = evaluateProposal(result.proposal, snapshot, false, m2Order !== null);
   const { normalization, ...modelDecision } = result.decision ?? validatedDecision;
   const decisionReasons: DecisionReason[] = [];
   if (normalization) decisionReasons.push({ code: normalization, message: p.summary });
@@ -83,7 +83,7 @@ export async function analyze(config: Config, provider: MarketDataProvider, symb
     decision: { ...modelDecision, reasons: [...decisionReasons, ...expiryReasons] },
     opportunity: { ...p, title, status, rewardRisk: p.targets.map(t => ({ target: t.price, ratio: risk ? Math.abs(t.price - entryReference!) / risk : null })),
       triggerVerified: false, priceReference: "markPrice", expiredReasons: expiryReasons.map(reason => reason.message) },
-    research: assessResearch(snapshot, p),
+    research: assessResearch(snapshot, p, m2Order !== null),
     market: { tickSize: snapshot.tickSize, ...researchContext(snapshot), asOf: snapshot.asOf, frames: snapshot.frames.map(({ recentCandles: _candles, zones: _zones, historicalRanges: _ranges, priceLevels: _priceLevels, ...f }) => f),
       ...(snapshot.triggerFrame ? { triggerFrame: snapshot.triggerFrame } : {}),
       chart: snapshot.frames.map(f => ({ interval: f.interval, candles: f.recentCandles.map(candleRow) })),

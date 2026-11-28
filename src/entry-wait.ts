@@ -22,7 +22,7 @@ const scanMs = INTERVAL_MS["5m"];
 type Store = ReturnType<typeof makeOrderStore>;
 type Analysis = Awaited<ReturnType<typeof analyze>>;
 type Wait = { analysisId: string; candleClosedAt: number; createdAt: number; waitUntil: number; base: string;
-  account?: string; proposal: Proposal & { entry: NonNullable<Proposal["entry"]>; stopLoss: number; direction: "long" | "short" } };
+  account?: string; structure?: "swing"; proposal: Proposal & { entry: NonNullable<Proposal["entry"]>; stopLoss: number; direction: "long" | "short" } };
 type FinishReason = "target_touched" | "stop_touched" | "stop_or_target_touched" | "wait_expired" | "structure_invalid" | "execution_disabled";
 const prefix = "records/entry-waits/v1";
 const jobPath = (candle: number) => `${prefix}/jobs/${candle}.json`;
@@ -81,7 +81,7 @@ export async function retainEntryWait(store: Store, env: Env, now: () => number,
   if (result.status !== "watch") return null;
   const createdAt = result.timing.completedAt;
   const account = orderBase && env.BINANCE_API_KEY?.trim() ? accountBinding(env) : undefined;
-  const wait = { schemaVersion: 1, analysisId: result.analysisId, candleClosedAt, createdAt, waitUntil: createdAt + waitMs, base,
+  const wait = { schemaVersion: 1, analysisId: result.analysisId, candleClosedAt, createdAt, waitUntil: createdAt + waitMs, base, structure: "swing",
     account, proposal: { ...proposal, status: "candidate", entry, stopLoss, direction } };
   if (!await store.create(jobPath(candleClosedAt), wait)) throw new AppError("ENTRY_WAIT_EXISTS", "该收盘时段已有等待方案。", 409);
   return { state: "waiting" as const, waitUntil: wait.waitUntil, analysisId: wait.analysisId };
@@ -161,12 +161,13 @@ export async function runEntryRecheck(options: { env: Env; now: () => number; re
     if (hit) { await resolve(wait, hit); return hit; }
     const { entry, direction, stopLoss, targets } = wait.proposal;
     const inRange = quote.price >= entry.min && quote.price <= entry.max;
-    const newStructure = closedCandleBoundary(now(), "15m") > closedCandleBoundary(wait.createdAt, "15m");
+    const structureInterval = wait.structure === "swing" ? "1h" : "15m";
+    const newStructure = closedCandleBoundary(now(), structureInterval) > closedCandleBoundary(wait.createdAt, structureInterval);
     if (!inRange && !newStructure) return "waiting";
     const snapshot = await market.snapshot(symbol, signal);
     const freshZone = snapshot.frames.flatMap(frame => frame.zones).find(zone => zone.id === wait.proposal.research.stopZoneId);
     try {
-      const { proposal } = evaluateProposal(wait.proposal, snapshot);
+      const { proposal } = evaluateProposal(wait.proposal, snapshot, false, wait.structure === "swing");
       if (proposal.status !== "candidate" || !freshZone || (direction === "long" ? stopLoss >= freshZone.lower : stopLoss <= freshZone.upper)) {
         await resolve(wait, "structure_invalid"); return "structure_invalid";
       }
