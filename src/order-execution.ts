@@ -204,8 +204,7 @@ export function makeProtectedExecution(config: OrderConfig, store: OrderStore, e
       throw new AppError("AUTO_ORDER_DEADLINE", "扫描调用剩余时间不足以开仓并提交保护单。", 409);
     }
     if (!await ready()) throw new AppError("ORDER_RECOVERY_NOT_READY", "订单保护恢复任务未就绪，暂时禁止开仓。", 503);
-    const quantity = draft?.quantity ?? config.quantity;
-    if (quantity !== config.quantity || expiresAt <= now()) {
+    if (expiresAt <= now() || draft && (typeof draft.quantity !== "string" || !DECIMAL.test(draft.quantity) || Number(draft.quantity) <= 0)) {
       throw new AppError("ORDER_DRAFT_EXPIRED", "草稿报价已失效，请刷新。", 409);
     }
     if (await store.read(`${orderPath(plan.owner, plan.id)}/intent.json`)) {
@@ -214,7 +213,7 @@ export function makeProtectedExecution(config: OrderConfig, store: OrderStore, e
     const [rules] = await Promise.all([exchange.rules(), exchange.assertFlat(), store.assertAtomicWrites()]);
     const quote = await exchange.quote();
     assertQuote(plan, quote, now());
-    const option = orderOption(draft?.option.kind ?? "limit", plan, quote, rules, config, !draft);
+    const option = orderOption(draft?.option.kind ?? "limit", plan, quote, rules, config, !draft, draft?.quantity);
     if (!supportsExits(rules) || typeof option === "string" ||
       draft && (option.stopLossPrice !== draft.option.stopLossPrice || option.takeProfitPrice !== draft.option.takeProfitPrice)) {
       throw new AppError("ORDER_RULE_CHANGED", typeof option === "string" ? option :
@@ -225,6 +224,7 @@ export function makeProtectedExecution(config: OrderConfig, store: OrderStore, e
       throw new AppError("ORDER_QUOTE_CHANGED", "盘口相较确认草稿变化过大，请刷新。", 409);
     }
     await beforeAutomaticEntry?.(quote, option);
+    const { quantity } = option;
     const intent: Intent = { ...(option.kind === "market" ? { version: 2, kind: "market" } :
       { version: 3, kind: option.kind, entryExpiresAt: now() + pendingEntryMs }),
       analysisId: plan.id, owner: plan.owner,

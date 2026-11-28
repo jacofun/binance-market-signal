@@ -1,7 +1,7 @@
 import { AppError, type ModelFailureDetails, type ModelOutputDetails, type ValidationDetails } from "./errors.js";
 import { boundedJson } from "./http.js";
 import { effectiveKind } from "./price-zones.js";
-import { blockingTargetObstacle, inside, researchContext, significantObstacle, structureZones, zoneUsable } from "./research.js";
+import { blockingTargetObstacle, inside, researchContext, significantObstacle, structureZones, swingStructureZones, zoneUsable } from "./research.js";
 import { onPriceGrid, tickPriceRange } from "./price-grid.js";
 import { candleRow } from "./market.js";
 import type { LlmConfig } from "./config.js";
@@ -127,7 +127,7 @@ export function validateProposal(raw: unknown, snapshot: Snapshot): Proposal {
   return evaluateProposal(raw, snapshot).proposal;
 }
 
-export function evaluateProposal(raw: unknown, snapshot: Snapshot, preserveResearchOnUnusablePlan = false): {
+export function evaluateProposal(raw: unknown, snapshot: Snapshot, preserveResearchOnUnusablePlan = false, swing = false): {
   proposal: Proposal; decision: ModelDecision;
 } {
   const r = object(raw, proposalSchema.required, "proposal");
@@ -198,7 +198,7 @@ export function evaluateProposal(raw: unknown, snapshot: Snapshot, preserveResea
     const badTick = prices.find(({ price }) => !onPriceGrid(price, snapshot.tickSize));
     if (badTick) reject("price_precision", "entry/stopLoss/targets", { reason: "price_off_tick_grid", ...badTick });
 
-    const zones = structureZones(snapshot);
+    const zones = swing ? swingStructureZones(snapshot) : structureZones(snapshot);
     const long = p.direction === "long";
     const direction = long ? 1 : -1;
     function requireZone(id: string | null, field: string, error: "unsupported_zone" | "unsupported_target",

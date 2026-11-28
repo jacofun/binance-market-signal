@@ -250,10 +250,10 @@ test("scanner and orders share one bucket and preserve existing order storage ac
 test("candidate previews fix both protective levels and issue no executable draft", async t => {
   const app = await start(t);
   const preview = await app.preview();
-  assert.equal(preview.quantity, "0.001");
+  assert.equal(preview.quantity, "0.015");
   assert.equal(preview.mode, "demo");
-  assert.deepEqual(preview.options.map(o => [o.kind, o.price, o.triggerPrice]), [
-    ["market", "10000.1", undefined], ["limit", "9985", undefined], ["conditional", "10020", "10020"],
+  assert.deepEqual(preview.options.map(o => [o.kind, o.price, o.triggerPrice, o.quantity]), [
+    ["market", "10000.1", undefined, "0.015"], ["limit", "9985", undefined, "0.02"], ["conditional", "10020", "10020", "0.011"],
   ]);
   for (const option of preview.options) {
     assert.equal(option.stopLossPrice, "9935");
@@ -293,7 +293,7 @@ test("invalid protective ticks, filters and stale quotes still fail preview with
   assert.deepEqual(offTick.data.options, []);
   assert.match(offTick.data.unavailable.market, /止盈或止损价格/);
   app.state.tickSize = "0.1";
-  app.state.notional = "50";
+  app.state.notional = "500";
   const lowNotional = await preview();
   assert.deepEqual(lowNotional.data.options, []);
   assert.match(lowNotional.data.unavailable.market, /名义金额/);
@@ -307,12 +307,25 @@ test("protective levels must straddle the actual preview entry for both directio
   const lot = { min: "0.001", max: "20", step: "0.001" };
   const rules = { kinds: ["MARKET", "LIMIT", "STOP"], times: ["GTX", "GTC"], lot, marketLot: lot,
     price: { min: "1", max: "1000000", step: "0.1" }, notional: "5", multiplierUp: "1.1", multiplierDown: "0.9" };
-  const config = { quantity: "0.001", maxRisk: 1 };
+  const config = { maxRisk: 1 };
   const plan = { status: "candidate", min: 9990, max: 10010 };
   assert.equal(orderOption("market", { ...plan, direction: "short", stop: 10100, target: 9800 }, quote, rules, config).takeProfitPrice, "9800");
   assert.match(orderOption("market", { ...plan, direction: "long", stop: 9900, target: 10000.1 }, quote, rules, config), /两侧/);
   assert.match(orderOption("market", { ...plan, direction: "short", stop: 9999.8, target: 9800 }, quote, rules, config), /两侧/);
   assert.match(orderOption("conditional", { ...plan, direction: "long", stop: 9900, target: 10009 }, quote, rules, config), /两侧/);
+});
+
+test("order quantity is the greatest permitted multiple of minimum order size within the risk budget", () => {
+  const quote = { mark: "10000", bid: "9999.9", ask: "10000", bidQty: "1", askQty: "1" };
+  const lot = { min: "0.002", max: "0.02", step: "0.001" };
+  const rules = { kinds: ["MARKET", "LIMIT"], times: ["IOC"], lot, marketLot: { min: "0.003", max: "0.007", step: "0.002" },
+    price: { min: "1", max: "1000000", step: "0.1" }, notional: "5", multiplierUp: "1.1", multiplierDown: "0.9" };
+  const plan = { status: "candidate", direction: "long", min: 9990, max: 10010, stop: 9900, target: 10200 };
+  assert.equal(orderOption("limit", plan, quote, rules, { maxRisk: 1.1 }, true).quantity, "0.01");
+  assert.equal(orderOption("limit", plan, quote, rules, { maxRisk: 1.2 }, true).quantity, "0.012");
+  assert.equal(orderOption("market", plan, quote, rules, { maxRisk: 1.1 }).quantity, "0.006");
+  assert.match(orderOption("limit", { ...plan, stop: 9000 }, quote, rules, { maxRisk: 1 }, true), /最小数量/);
+  assert.match(orderOption("market", plan, quote, rules, { maxRisk: 0.59 }, false, "0.006"), /已确认的数量/);
 });
 
 test("legacy accepted, uncertain and rejected records remain readable only by their owner", async t => {
@@ -347,7 +360,7 @@ test("manual analysis and submission share an analysis ID in the trade logs", as
   assert.equal(decision.orderPermitIssued, true);
   assert.equal(decision.decisionSource, "deterministic");
   assert.deepEqual(decision.snapshot, m2Snapshot());
-  assert.equal(decision.deterministicVersion, "deterministic-m1-m2-v3");
+  assert.equal(decision.deterministicVersion, "deterministic-m1-m2-v4-swing");
   const submission = await app.submit(entryDraft(preview));
   assert.equal(submission.http, 200);
   const outcome = app.objects.get(`${tradeLogs}/outcomes/${preview.analysisId}/submission.json`);
@@ -551,7 +564,7 @@ test("owner-confirmed entry runs once and attaches stop then take profit to the 
   assert.equal(responses.filter(r => r.http === 409).length, 1);
   const calls = mutations(app);
   assert.deepEqual(calls.map(call => call.params.get("type")), ["MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"]);
-  assert.equal(calls[0].params.get("quantity"), "0.001");
+  assert.equal(calls[0].params.get("quantity"), preview.options.find(option => option.kind === "market").quantity);
   assert.equal(calls[0].params.get("side"), "BUY");
   assert.deepEqual(calls.slice(1).map(call => call.params.get("triggerPrice")), ["9935", "10180"]);
   for (const call of calls.slice(1)) {

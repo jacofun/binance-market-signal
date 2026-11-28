@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { evaluateM1Trigger } from "../build/m1-trigger.js";
 import { deterministicProposal, generateM2Order } from "../build/m2-order.js";
-import { validateProposal } from "../build/model.js";
+import { evaluateProposal, validateProposal } from "../build/model.js";
 import { m2Snapshot, snapshot } from "./fixtures.mjs";
 
 const hourly = market => market.frames.find(frame => frame.interval === "1h");
 const short = market => market.frames.find(frame => frame.interval === "15m");
 
-test("deterministic long order uses the M1 zone, tick-aligned prices and the adverse entry for R", () => {
+test("deterministic long order uses structural zones, tick-aligned prices and the adverse entry for R", () => {
   const market = m2Snapshot();
   const first = hourly(market).zones.find(zone => zone.id === "up");
   first.lower = 10180.04;
@@ -28,6 +28,22 @@ test("deterministic long order uses the M1 zone, tick-aligned prices and the adv
   assert.equal(order.riskReward, order.takeProfits[0].rMultiple);
   assert.deepEqual(generateM2Order(market, trigger, "trend"), order);
   assert.equal(validateProposal(deterministicProposal(market, trigger, order), market).status, "candidate");
+});
+
+test("M2 uses hourly ATR and higher timeframe zones independently of M1's near zone", () => {
+  const market = m2Snapshot();
+  const [support] = hourly(market).zones;
+  hourly(market).atr14 = 220;
+  short(market).zones = [{ ...support, interval: "15m", id: "tight-support", lower: 9990, upper: 10010 },
+    { ...support, interval: "15m", id: "tight-resistance", kind: "resistance", lower: 10050, upper: 10065, touches: 3 }];
+  const trigger = evaluateM1Trigger(market);
+  assert.ok(trigger.triggered);
+  const order = generateM2Order(market, { ...trigger, keyFeatures: { ...trigger.keyFeatures, zone: short(market).zones[0] } });
+  assert.equal(order.keyFeatures.entryZoneId, "entry");
+  assert.equal(order.keyFeatures.atr1h, 220);
+  assert.equal(order.stopLoss, 9870);
+  assert.equal(order.takeProfits[0].price, 10180);
+  assert.equal(evaluateProposal(deterministicProposal(market, trigger, order), market, false, true).proposal.status, "candidate");
 });
 
 test("short proposals round toward the inside of target zones and beyond the stop", () => {

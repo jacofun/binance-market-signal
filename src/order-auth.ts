@@ -19,7 +19,6 @@ export interface OrderConfig extends ReturnType<typeof loadOssConfig> {
   base: string;
   apiKey: string;
   apiSecret: string;
-  quantity: string;
   maxRisk: number;
   prefix: string;
   issuer: string;
@@ -49,17 +48,15 @@ export function loadOrderConfig(env: Env): OrderConfig {
   };
   const base = configuredOrderBase(env);
   if (!base) throw bad("BINANCE_BASE_URL");
-  const quantity = env.SIGNAL_ORDER_QUANTITY?.trim() || "0.001";
   const risk = env.SIGNAL_ORDER_MAX_RISK_USDT?.trim() || "1";
   const positiveDecimal = /^(?:0|[1-9]\d{0,4})(?:\.\d{1,8})?$/;
-  if (!positiveDecimal.test(quantity) || Number(quantity) <= 0) throw bad("SIGNAL_ORDER_QUANTITY");
   if (!positiveDecimal.test(risk) || Number(risk) <= 0) throw bad("SIGNAL_ORDER_MAX_RISK_USDT");
   const prefix = env.SIGNAL_ORDER_OSS_PREFIX?.trim() || "private/market-signal-orders/v1";
   if (!/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+){0,7}$/.test(prefix) || prefix.length > 180) throw bad("SIGNAL_ORDER_OSS_PREFIX");
   return {
     ...loadOssConfig(env, "ORDER"),
     mode, executionEnabled: env.SIGNAL_ORDER_EXECUTE === "true",
-    base, quantity, maxRisk: Number(risk),
+    base, maxRisk: Number(risk),
     prefix: `${prefix}/${mode}`,
     apiKey: required("BINANCE_API_KEY", /^[A-Za-z0-9_-]{16,200}$/),
     apiSecret: required("BINANCE_API_SECRET", /^[A-Za-z0-9_-]{16,200}$/),

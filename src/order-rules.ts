@@ -11,7 +11,7 @@ export interface TradingRules {
   notional: string; multiplierUp: string; multiplierDown: string;
 }
 export interface OrderOption {
-  kind: OrderKind; price: string; timeInForce?: "IOC"; triggerPrice?: string;
+  kind: OrderKind; price: string; quantity: string; timeInForce?: "IOC"; triggerPrice?: string;
   stopLossPrice: string; takeProfitPrice: string; risk: number; notional: number;
 }
 export const DECIMAL = /^\d{1,16}(?:\.\d{1,12})?$/;
@@ -25,6 +25,37 @@ function onGrid(value: string, limits: Grid) {
   const v = units(value), min = units(limits.min), max = units(limits.max), step = units(limits.step);
   return v > 0n && (min === 0n || v >= min) && (max === 0n || v <= max) && (step === 0n || v % step === 0n);
 }
+const decimalUnit = 10n ** 12n;
+function leastCommonMultiple(a: bigint, b: bigint) {
+  if (b === 0n) return a;
+  let x = a, y = b;
+  while (y) [x, y] = [y, x % y];
+  return a / x * b;
+}
+function quantityText(value: bigint) {
+  const whole = value / decimalUnit;
+  const fraction = (value % decimalUnit).toString().padStart(12, "0").replace(/0+$/, "");
+  return fraction ? `${whole}.${fraction}` : String(whole);
+}
+function riskSizedQuantity(price: string, stop: string, budget: number, lots: Grid[], confirmedQuantity?: string) {
+  let increment = lots.reduce((largest, lot) => units(lot.min) > largest ? units(lot.min) : largest, 0n);
+  if (!increment) increment = units(lots[0]!.step);
+  if (!increment || !DECIMAL.test(price) || !DECIMAL.test(stop)) return undefined;
+  let distance = units(price) - units(stop);
+  if (distance < 0n) distance = -distance;
+  if (!distance) return undefined;
+  for (const lot of lots) increment = leastCommonMultiple(increment, units(lot.step));
+  let cap = units(budget.toFixed(8)) * decimalUnit / distance;
+  for (const lot of lots) {
+    const max = units(lot.max);
+    if (max > 0n && max < cap) cap = max;
+  }
+  if (confirmedQuantity !== undefined && !DECIMAL.test(confirmedQuantity)) return undefined;
+  const quantity = confirmedQuantity === undefined ? cap / increment * increment : units(confirmedQuantity);
+  const text = quantityText(quantity);
+  // Existing drafts may use a smaller quantity. They must still satisfy the current budget and filters.
+  return quantity > 0n && quantity <= cap && lots.every(lot => onGrid(text, lot)) ? text : undefined;
+}
 function priceText(value: number) {
   return String(value);
 }
@@ -37,7 +68,8 @@ export function demoOrderPrices(direction: OrderPlan["direction"], quote: Quote,
   const tick = Number(rules.price.step);
   const decimals = (rules.price.step.split(".")[1] || "").length;
   const mark = Number(quote.mark);
-  const distance = Math.min(mark * 0.0015, config.maxRisk / Number(config.quantity) * 0.75);
+  const minQty = Math.max(Number(rules.lot.min), Number(rules.marketLot.min), Number(rules.lot.step), Number(rules.marketLot.step));
+  const distance = Math.min(mark * 0.0015, config.maxRisk / minQty * 0.75);
   if (tick <= 0 || distance < 4 * tick) throw reject();
   const band = Math.max(1, Math.floor(Math.min(distance / 4, mark * 0.0004) / tick));
   const price = (ticks: number) => Number((ticks * tick).toFixed(decimals));
@@ -66,7 +98,7 @@ export function assertQuote(plan: OrderPlan, quote: Quote, now: number) {
 }
 
 export function orderOption(kind: OrderKind, plan: OrderPlan, quote: Quote, rules: TradingRules,
-  config: OrderConfig, immediate = false): OrderOption | string {
+  config: OrderConfig, immediate = false, confirmedQuantity?: string): OrderOption | string {
   const buy = plan.direction === "long";
   const mark = Number(quote.mark);
   const higher = Number(quote.ask);
@@ -80,28 +112,29 @@ export function orderOption(kind: OrderKind, plan: OrderPlan, quote: Quote, rule
   const price = crossing ? (buy ? quote.ask : quote.bid) :
     priceText(conditional ? bound : buy ? plan.min : plan.max);
   const reference = Number(price);
-  const quantity = Number(config.quantity);
   const stopLossPrice = priceText(plan.stop);
   const takeProfitPrice = priceText(plan.target);
   const exitsOnSides = buy ? plan.stop < reference && reference < plan.target : plan.target < reference && reference < plan.stop;
   if (!exitsOnSides) return "止盈和止损须位于预计入场价的两侧，且符合开仓方向。";
   if (!onGrid(stopLossPrice, rules.price) || !onGrid(takeProfitPrice, rules.price)) return "止盈或止损价格不符合交易所价格步长与上下限。";
-  const risk = Math.abs(reference - plan.stop) * quantity;
-  const notional = reference * quantity;
   if (!rules.kinds.includes(TYPES[kind]) || (!market && !rules.times.includes(immediate ? "IOC" : conditional ? "GTC" : "GTX"))) return "交易所未开放此委托类型。";
   if (reference < plan.min || reference > plan.max) return `预计入场价格 ${reference} 超出研究入场区 ${plan.min}–${plan.max}。`;
   if (crossing && (mark < plan.min || mark > plan.max)) return `标记价 ${mark} 超出研究入场区 ${plan.min}–${plan.max}。`;
-  if (market && Number(buy ? quote.askQty : quote.bidQty) < quantity) {
-    return "盘口深度不足或盘口价格已变化。";
-  }
   if (kind === "limit" && !immediate && (buy ? reference >= higher : reference <= lower)) return "限价已经跨过对手价，无法提交只挂单委托。";
   if (conditional && (triggerPrice !== price || (buy ? Number(triggerPrice) <= mark : Number(triggerPrice) >= mark))) return "标记价格已到达或越过条件触发价。";
-  if (!onGrid(config.quantity, rules.lot) || (market && !onGrid(config.quantity, rules.marketLot)) || (!market && !onGrid(price, rules.price))) {
-    return "数量或价格不符合交易所步长与上下限。";
-  }
+  if (!market && !onGrid(price, rules.price)) return "价格不符合交易所步长与上下限。";
   if (!market && (reference > mark * Number(rules.multiplierUp) || reference < mark * Number(rules.multiplierDown))) return "委托价格超过交易所标记价浮动限制。";
+  const lots = market ? [rules.lot, rules.marketLot] : [rules.lot];
+  const sized = riskSizedQuantity(price, stopLossPrice, config.maxRisk, lots, confirmedQuantity);
+  if (!sized) return confirmedQuantity === undefined
+    ? `按入场价 ${reference} 和止损 ${plan.stop} 计算，风险预算 ${config.maxRisk} USDT 内没有满足交易所最小数量和步长的开仓量。`
+    : `已确认的数量不满足当前风险预算 ${config.maxRisk} USDT 或交易所数量规则，请刷新草稿。`;
+  const quantity = Number(sized);
+  if (market && Number(buy ? quote.askQty : quote.bidQty) < quantity) return "盘口深度不足或盘口价格已变化。";
+  const risk = Math.abs(reference - plan.stop) * quantity;
+  const notional = reference * quantity;
   const checkedNotional = market ? mark * quantity : notional;
   if (checkedNotional + 1e-9 < Number(rules.notional)) return `委托名义金额 ${checkedNotional.toFixed(4)} USDT，低于交易所最低要求 ${rules.notional} USDT。`;
   if (risk > config.maxRisk + 1e-9) return `按研究失效价估算的价差风险 ${risk.toFixed(6)} USDT，超过配置上限 ${config.maxRisk} USDT。`;
-  return { kind, price, ...(immediate ? { timeInForce: "IOC" as const } : {}), ...(triggerPrice ? { triggerPrice } : {}), stopLossPrice, takeProfitPrice, risk, notional };
+  return { kind, price, quantity: sized, ...(immediate ? { timeInForce: "IOC" as const } : {}), ...(triggerPrice ? { triggerPrice } : {}), stopLossPrice, takeProfitPrice, risk, notional };
 }

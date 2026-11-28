@@ -23,7 +23,7 @@ function candles(interval, at, state) {
     const low = interval === "1h" && i === 195 ? 9995 : close - 1;
     const highVolume = interval === "5m" && !state.noTrigger || interval === "15m" && state.noTrigger;
     const volume = i === 199 && highVolume ? 20 : 10;
-    [row[1], row[2], row[3], row[4], row[5]] = [close, high, low, close, volume].map(String);
+    [row[1], row[2], row[3], row[4], row[5]] = [close - 0.5, high, low, close, volume].map(String);
     return row;
   });
 }
@@ -223,9 +223,9 @@ test("the timer uses fresh REST 5m volume evidence alongside the 4h/1h/15m struc
   assert.equal(saved.market.triggerFrame.lastCloseTime, close - 1);
   assert.equal(saved.market.frames.find(frame => frame.interval === "15m").lastCloseTime, NOW - 1);
   assert.equal(saved.m1Trigger.keyFeatures.triggerInterval, "5m");
-  assert.equal(saved.m2Order.keyFeatures.atr15m, saved.market.frames.find(frame => frame.interval === "15m").atr14);
+  assert.equal(saved.m2Order.keyFeatures.atr1h, saved.market.frames.find(frame => frame.interval === "1h").atr14);
   assert.equal(saved.opportunity.evidence[0].metric, "5m.volumePrice");
-  assert.deepEqual(saved.model, { name: "m1-m2", promptVersion: "deterministic-m1-m2-v3-5m", inputTokens: null, outputTokens: null });
+  assert.deepEqual(saved.model, { name: "m1-m2", promptVersion: "deterministic-m1-m2-v4-swing-5m", inputTokens: null, outputTokens: null });
   const decision = app.decision(result.analysisId);
   assert.equal(decision.schemaVersion, 1);
   assert.equal(decision.recordType, "decision");
@@ -235,7 +235,15 @@ test("the timer uses fresh REST 5m volume evidence alongside the 4h/1h/15m struc
   assert.deepEqual(decision.m1, saved.m1Trigger);
   assert.deepEqual(decision.m2, saved.m2Order);
   assert.equal(decision.snapshot.triggerCandles.length, 200);
-  assert.equal(decision.snapshot.triggerCandles.at(-1).closeTime, close - 1);
+  const candle = decision.snapshot.triggerCandles.at(-1);
+  assert.equal(candle.openTime, close - period);
+  assert.equal(candle.closeTime, close - 1);
+  assert.notEqual(candle.open, candle.close);
+  assert.equal(candle.close, 10000);
+  assert.equal(saved.m1Trigger.keyFeatures.close, candle.close);
+  const list = await app.post("/scans", { version: 5 }, app.ticket());
+  const row = list.data.records.find(record => record.candleClosedAt === close);
+  assert.equal(row.close, candle.close);
   assert.equal(app.outcome(result.analysisId).reason, "auto_execution_disabled");
   assert.deepEqual(app.marketCalls.filter(call => call.interval).map(call => call.interval).sort(), ["15m", "1h", "4h", "5m", "5m"]);
   assert.ok(saved.market.chart.every(frame => frame.candles.length === 200));
@@ -391,10 +399,12 @@ test("out-of-range M2 waits and a later quote enters through protected IOC only 
   assert.equal((await app.recheck()).data.results[0].result, "waiting");
   app.state.now += 60000;
   app.state.mark = 10000;
+  app.state.entryQty = String(Math.floor(1 / ((10000.1 - plan.stopLoss) * 0.001)) * 0.001);
   await app.recover();
   await Promise.all([app.recheck(), app.recheck()]);
   assert.equal(app.submissions.length, 3, JSON.stringify(app.logs.slice(-8)));
   assert.equal(app.submissions[0].timeInForce, "IOC");
+  assert.equal(Number(app.submissions[0].quantity), Number(app.state.entryQty));
   assert.deepEqual(app.submissions.slice(1).map(item => [item.type, Number(item.triggerPrice)]),
     [["STOP_MARKET", plan.stopLoss], ["TAKE_PROFIT_MARKET", plan.takeProfits[0].price]]);
   assert.equal((await app.execution(waiting)).data.execution.state, "filled");
@@ -534,7 +544,7 @@ test("protected execution still enforces recovery, price risk and both order swi
     const report = (await app.execution(result)).data.execution;
     assert.equal(report.state, "blocked");
     assert.equal(report.reasonCode, code);
-    if (code === "ORDER_RULE_CHANGED") assert.match(report.message, /超过配置上限 0\.01 USDT/);
+    if (code === "ORDER_RULE_CHANGED") assert.match(report.message, /风险预算 0\.01 USDT 内没有满足交易所最小数量/);
     assert.deepEqual(app.submissions, []);
   }
 });
