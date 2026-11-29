@@ -16,7 +16,9 @@ import { makeOrders } from "./orders.js";
 import { makeScanHistory } from "./scan-history.js";
 import { ENTRY_RECHECK_TRIGGER, runEntryRecheck, validateEntryRecheckTimer } from "./entry-wait.js";
 import { exportScanDecisions } from "./scan-export.js";
-import { makeTradeResultLog } from "./trade-result-log.js";
+import { makeTradeResultLog, readTradeSettlement } from "./trade-result-log.js";
+import { loadAnalysisArchiveConfig } from "./oss-config.js";
+import { drainTradeReconciliation, queueHistoricalReconciliation, RECONCILE_TRIGGER, validateReconciliationTimer } from "./trade-reconciliation.js";
 import { analysisIdPattern, attachAutomaticScanArchive, AUTO_ANALYSIS_TRIGGER, readAutomaticScanRows,
   readLinkedAnalysisArchive, readLinkedExecution, runAutoAnalysis, validateAutoAnalysisTimer } from "./auto-analysis.js";
 
@@ -105,6 +107,30 @@ export function makeServer({ env = process.env, provider, model, now = Date.now,
         if (Object.keys(input).length === 1 && input.action === "health") { send(200, health()); return; }
         // FC reserves x-fc-* headers and marks event invocations as /invoke.
         const timerEvent = path === "/invoke" && !origin && req.headers["x-fc-control-path"] === "/invoke";
+        if (timerEvent && input.triggerName === RECONCILE_TRIGGER) {
+          isOrder = true;
+          orderAction = "reconcile";
+          validateReconciliationTimer(input, now());
+          const settings = ordersConfig();
+          const deadline = startedAt + 95000;
+          const market = new RestMarketDataProvider(loadConfig({ ...env, MARKET_DATA_MODE: "rest", USE_DETERMINISTIC_MODELS: "true" }),
+            analysisFetch, now, settings.base);
+          const result = await drainTradeReconciliation({ store: makeOrderStore(settings, now, orderFetch),
+            archive: makeOrderStore(loadAnalysisArchiveConfig(env), now, analysisFetch, "SCAN"),
+            apiKey: settings.apiKey, exchange: makeOrderExchange(settings, now, orderFetch), now, deadline,
+            markPath: (entry, exit) => market.holdingMarkPriceExtremes("BTCUSDT", entry, exit,
+              AbortSignal.timeout(Math.max(1, Math.min(18000, deadline - now() - 7000)))),
+            report: event => logger.info(JSON.stringify({ requestId, ...event })) });
+          logger.info(JSON.stringify({ event: "market_trades_reconciled", requestId, ...result }));
+          send(200, { requestId, ...result }); return;
+        }
+        if (timerEvent && input.action === "reconcile-trade-results" && Object.keys(input).length === 2) {
+          isOrder = true;
+          orderAction = "reconcile_backfill";
+          const settings = ordersConfig();
+          const records = await queueHistoricalReconciliation(makeOrderStore(settings, now, orderFetch), settings.apiKey, input.analysisIds, now());
+          send(200, { requestId, records }); return;
+        }
         if (timerEvent && input.triggerName === AUTO_ANALYSIS_TRIGGER) {
           const triggeredAt = validateAutoAnalysisTimer(input, now());
           const result = await runAutoAnalysis(requestId, triggeredAt, {
@@ -159,7 +185,8 @@ export function makeServer({ env = process.env, provider, model, now = Date.now,
         const input = await body(req);
         if (input.action === "preview" || input.action === "submit" || input.action === "status" || input.action === "demo-plan") orderAction = input.action;
         const orders = makeOrders(settings, makeOrderStore(settings, now, orderFetch), makeOrderExchange(settings, now, orderFetch),
-          now, event => logger.info(JSON.stringify({ requestId, ...event })), tradeResults);
+          now, event => logger.info(JSON.stringify({ requestId, ...event })), tradeResults,
+          id => readTradeSettlement(makeOrderStore(loadAnalysisArchiveConfig(env), now, analysisFetch, "SCAN"), id));
         const result = await orders(input, token);
         send(200, { requestId, ...result });
         return;

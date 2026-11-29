@@ -44,6 +44,8 @@ def target_from_yaml(path):
             raise ValueError()
         if not re.fullmatch(r"(?:[0-9]|[1-5][0-9]) \* \* \* \* \*", props["entryRecheckCron"]):
             raise ValueError()
+        if not re.fullmatch(r"(?:[0-9]|[1-5][0-9]) \*/(?:[1-9]|[1-5][0-9]) \* \* \* \*", props["reconciliationCron"]):
+            raise ValueError()
         return props
     except (KeyError, TypeError, ValueError, AttributeError):
         raise DeployError("s.yaml deployment target is invalid.") from None
@@ -257,6 +259,9 @@ def main():
     result["entryRecheckSchedule"] = sync_analysis_schedule(client, target, "market-entry-recheck", "entryRecheckCron")
     if result["entryRecheckSchedule"] != "verified":
         print(f"::warning title=Entry recheck schedule::Check market-entry-recheck in FC ({result['entryRecheckSchedule']}).")
+    result["reconciliationSchedule"] = sync_analysis_schedule(client, target, "market-trade-reconcile", "reconciliationCron")
+    if result["reconciliationSchedule"] != "verified":
+        print(f"::warning title=Trade reconciliation schedule::Check market-trade-reconcile in FC ({result['reconciliationSchedule']}).")
     (root / "dist/deploy-result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))
     if os.environ.get("GITHUB_STEP_SUMMARY"):

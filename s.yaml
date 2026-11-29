@@ -1,5 +1,5 @@
 # CI preserves environment variables, role, layers and resources.
-# After code verification it reconciles existing analysis and entry recheck timers.
+# After code verification it reconciles existing timers.
 edition: 3.0.0
 name: binance-market-signal
 access: default
@@ -21,3 +21,4 @@ resources:
       code: ./dist/binance-market-signal.zip
       analysisCron: "5 */5 * * * *"
       entryRecheckCron: "15 * * * * *"
+      reconciliationCron: "45 */5 * * * *"

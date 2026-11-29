@@ -4,6 +4,7 @@ import type { ExchangeOrder, OrderExchange, PositionSide, ProtectionLeg } from "
 import { assertQuote, DECIMAL, orderOption, type OrderOption, type Quote, type TradingRules } from "./order-rules.js";
 import type { OrderStore } from "./order-oss.js";
 import { closedTradeOutcome, type TradeResultLog } from "./trade-result-log.js";
+import { enqueueTradeReconciliation } from "./trade-reconcile-queue.js";
 
 const activePath = "locks/btcusdt.json";
 const heartbeatPath = "protection/heartbeat.json";
@@ -20,12 +21,12 @@ type ProtectionState = "pending" | "active" | "attention" | "closed" | "not_requ
 export interface ProtectedDraft {
   plan: OrderPlan; option: OrderOption; quantity: string; expiresAt: number;
 }
-type Intent = {
+export type Intent = {
   analysisId: string; owner: string; clientId: string;
   apiKeyHash: string; side: PositionSide; quantity: string; stop: string; target: string; openingUntil: number;
   decisionSource?: "deterministic";
 } & ({ version: 2; kind: "market" } | { version: 3; kind: "limit" | "conditional"; entryExpiresAt: number });
-const orderPath = (owner: string, id: string) => `attempts/${owner}/${id}`;
+export const orderPath = (owner: string, id: string) => `attempts/${owner}/${id}`;
 const detailedError = (error: unknown) => ({
   error: exceptionChain(error), ...(error instanceof AppError ? error.upstream : {}),
 });
@@ -44,7 +45,7 @@ export function isProtectedIntent(value: unknown): value is Intent {
 }
 const hasFinalFill = (entry: ExchangeOrder) =>
   terminalEntry.has(entry.childStatus ?? entry.exchangeStatus ?? "") && entry.executedQty !== undefined;
-const legId = (intent: Intent, leg: ProtectionLeg) => `ms${leg === "stop" ? "s" : "t"}${intent.clientId.slice(3)}`;
+export const legId = (intent: Intent, leg: ProtectionLeg) => `ms${leg === "stop" ? "s" : "t"}${intent.clientId.slice(3)}`;
 
 export function makeProtectedExecution(config: OrderConfig, store: OrderStore, exchange: OrderExchange, now: () => number,
   report: (event: Record<string, unknown>) => void, tradeResults?: TradeResultLog) {
@@ -57,10 +58,11 @@ export function makeProtectedExecution(config: OrderConfig, store: OrderStore, e
     stop: { price: intent.stop, clientId: legId(intent, "stop"), exchangeStatus: stopStatus ?? null },
     target: { price: intent.target, clientId: legId(intent, "target"), exchangeStatus: targetStatus ?? null },
   });
-  const result = (intent: Intent, protection: ReturnType<typeof protectedStatus>, entry?: ExchangeOrder | null) => ({
-    mode: config.mode, ...context(intent), kind: intent.kind, ...(entry ?? { state: "unknown" as const }), protection,
-    ...(intent.version === 3 ? { entryExpiresAt: intent.entryExpiresAt } : {}),
-  });
+  const result = (intent: Intent, protection: ReturnType<typeof protectedStatus>, entry?: ExchangeOrder | null) => {
+    const { orderId: _orderId, ...publicEntry } = entry ?? { state: "unknown" as const };
+    return { mode: config.mode, ...context(intent), kind: intent.kind, ...publicEntry, protection,
+      ...(intent.version === 3 ? { entryExpiresAt: intent.entryExpiresAt } : {}) };
+  };
   async function logExecution(intent: Intent, outcome: ReturnType<typeof result>, phase: "submission" | "recovery",
     submitted?: { issuedAt: number; option: OrderOption }) {
     if (!tradeResults || intent.decisionSource !== "deterministic") return;
@@ -73,6 +75,8 @@ export function makeProtectedExecution(config: OrderConfig, store: OrderStore, e
       entryUpdatedAt: updatedAt, protection: protection.state, stopStatus: protection.stop.exchangeStatus,
       targetStatus: protection.target.exchangeStatus };
     if (protection.state === "closed") {
+      try { await enqueueTradeReconciliation(store, intent, now()); }
+      catch (error) { report({ event: "trade_reconciliation_enqueue_failed", ...context(intent), ...detailedError(error) }); }
       let resolved = closedTradeOutcome(outcome, [], intent.side, intent.stop);
       try {
         const exits = await Promise.all(legs.filter(leg => protection[leg].exchangeStatus === "FINISHED").map(async leg => ({

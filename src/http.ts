@@ -30,6 +30,10 @@ export function boundedJson(response: Response, limit: number, code: string): Pr
   return parseBounded(response, limit, code, JSON.parse);
 }
 
+export function boundedText(response: Response, limit: number, code: string): Promise<string> {
+  return parseBounded(response, limit, code, body => body);
+}
+
 export function boundedJsonLines(response: Response, limit: number, code: string): Promise<unknown[]> {
   return parseBounded(response, limit, code, body => body.trim() ? body.trim().split("\n").map(line => JSON.parse(line)) : []);
 }
