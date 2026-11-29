@@ -64,14 +64,16 @@ async function testServer(t, limit, state = { now: NOW + 5000 }, objects = new M
       }
       return current === undefined ? new Response(null, { status: 404, headers: ossHeaders }) : new Response(current);
     }
-    marketCalls.push({ host: url.hostname, path: url.pathname, interval: url.searchParams.get("interval") });
+    marketCalls.push({ host: url.hostname, path: url.pathname, interval: url.searchParams.get("interval"), at: state.now });
     assert.equal(url.hostname, state.autoOrder && state.execution ? demoHost : "fapi.binance.com");
     if (url.pathname.endsWith("/time")) return Response.json({ serverTime: state.now });
     if (url.pathname.endsWith("/exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT",
       contractType: "PERPETUAL", filters: [{ filterType: "PRICE_FILTER", tickSize: "0.10" }] }] });
-    if (url.pathname.endsWith("/premiumIndex")) return Response.json({ symbol: "BTCUSDT",
-      markPrice: String(state.mark ?? 10000), indexPrice: "10000", lastFundingRate: "0",
-      nextFundingTime: state.now + 3600000, time: state.now });
+    if (url.pathname.endsWith("/premiumIndex")) {
+      if (state.now < (state.markRateLimitUntil ?? 0)) return new Response(null, { status: 429, headers: { "retry-after": "15" } });
+      return Response.json({ symbol: "BTCUSDT", markPrice: String(state.mark ?? 10000), indexPrice: "10000", lastFundingRate: "0",
+        nextFundingTime: state.now + 3600000, time: state.now });
+    }
     if (url.pathname.endsWith("/openInterestHist")) {
       return Response.json([{ symbol: "BTCUSDT", timestamp: state.now - 1000, sumOpenInterest: "100", sumOpenInterestValue: "1000000" }]);
     }
@@ -173,6 +175,7 @@ async function testServer(t, limit, state = { now: NOW + 5000 }, objects = new M
       SIGNAL_ORDER_MODE: "demo", BINANCE_BASE_URL: `https://${demoHost}`, SIGNAL_ORDER_MAX_RISK_USDT: state.maxRisk,
       BINANCE_API_KEY: "test-binance-apikey", BINANCE_API_SECRET: "test-binance-secret" },
     now: () => state.now, analysisFetch, orderFetch,
+    entryRecheckPause: async ms => state.pollPause ? state.pollPause(ms) : false,
     model: async () => assert.fail("timer called the model"),
     logger: { info: line => logs.push(JSON.parse(line)), error: line => logs.push(JSON.parse(line)) },
   });
@@ -429,6 +432,77 @@ test("out-of-range M2 waits and a later quote enters through protected IOC only 
   assert.equal((await app.execution(waiting)).data.execution.state, "filled");
   assert.equal((await app.recheck()).data.results[0].result, "resolved");
   assert.equal([...app.objects.keys()].filter(key => key.startsWith(`${tradeLogs}/decisions/`)).length, 2);
+});
+
+test("one timer invocation samples every three seconds and can capture a later in-range quote", async t => {
+  const { app, waiting, plan } = await waitingSetup(t);
+  app.state.now += 10000;
+  const first = app.state.now;
+  const markCalls = app.marketCalls.length;
+  const delays = [];
+  app.state.pollPause = ms => {
+    delays.push(ms);
+    app.state.now += ms;
+    if (delays.length === 3) app.state.mark = 10000;
+    return true;
+  };
+  app.state.entryQty = String(Math.floor(1 / ((10000.1 - plan.stopLoss) * 0.001)) * 0.001);
+  assert.equal((await app.recheck()).data.results[0].result, "accepted");
+  const calls = app.marketCalls.slice(markCalls);
+  assert.deepEqual(calls.filter(x => x.path.endsWith("/premiumIndex")).map(x => x.at),
+    [first, first + 3000, first + 6000, first + 9000, first + 9000]);
+  assert.equal(calls.filter(x => x.path.endsWith("/markPriceKlines")).length, 3);
+  assert.equal(app.submissions.filter(x => x.timeInForce === "IOC").length, 1);
+  assert.equal((await app.execution(waiting)).data.execution.state, "filled");
+});
+
+test("a polling invocation hands off to the next scheduled minute without submitting out-of-range", async t => {
+  const { app } = await waitingSetup(t);
+  const scheduledAt = app.state.now + 10_000;
+  app.state.now = scheduledAt + 2000; // Delayed FC delivery.
+  const first = app.state.now;
+  const start = app.marketCalls.length;
+  app.state.pollPause = ms => { app.state.now += ms; return true; };
+  assert.equal((await app.timer("market-entry-recheck", scheduledAt)).data.results[0].result, "waiting");
+  assert.deepEqual(app.marketCalls.slice(start).filter(x => x.path.endsWith("/premiumIndex")).map(x => x.at),
+    Array.from({ length: 20 }, (_, i) => first + i * 3000));
+  assert.ok(app.state.now < scheduledAt + 60000);
+  assert.deepEqual(app.submissions, []);
+});
+
+test("fast samples back off after a rate limit before resuming", async t => {
+  const { app } = await waitingSetup(t);
+  const first = app.state.now;
+  const start = app.marketCalls.length;
+  app.state.markRateLimitUntil = first + 15000;
+  app.state.pollPause = ms => { app.state.now += ms; return true; };
+  assert.equal((await app.recheck()).data.results[0].result, "waiting");
+  const marks = app.marketCalls.slice(start).filter(x => x.path.endsWith("/premiumIndex")).map(x => x.at);
+  assert.deepEqual(marks.slice(0, 3), [first, first + 15000, first + 18000]);
+  assert.deepEqual(app.submissions, []);
+});
+
+test("an idle invocation can pick up a new wait added after a five-minute close", async t => {
+  const app = await testServer(t, "5", { now: NOW + 5000, autoOrder: true, execution: true });
+  const baseline = await app.invoke();
+  const plan = app.saved(baseline.analysisId).m2Order;
+  const close = NOW + period;
+  app.state.now = close - 15000;
+  app.state.mark = plan.entryRange.max + 1;
+  const start = app.marketCalls.length;
+  let queued;
+  app.state.pollPause = async ms => {
+    app.state.now += ms;
+    if (!queued && app.state.now >= close + 5000) queued = await app.invoke();
+    return true;
+  };
+  const result = await app.recheck();
+  assert.equal(queued.entryWait.state, "waiting");
+  assert.deepEqual(result.data.results, [{ analysisId: queued.analysisId, result: "waiting" }]);
+  const marks = app.marketCalls.slice(start).filter(x => x.path.endsWith("/premiumIndex")).map(x => x.at);
+  assert.ok(marks.every(at => at >= close + 5000));
+  assert.ok(marks.includes(close + 12000));
+  assert.deepEqual(app.submissions, []);
 });
 
 test("a new five-minute signal for the same zone does not replace or bypass the pending plan", async t => {

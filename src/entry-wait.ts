@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { analyze } from "./analysis.js";
 import { loadConfig, type Env } from "./config.js";
 import { AppError, publicError } from "./errors.js";
@@ -18,6 +19,8 @@ export const ENTRY_RECHECK_TRIGGER = "market-entry-recheck";
 const symbol = "BTCUSDT";
 const production = "https://fapi.binance.com";
 const waitMs = 15 * INTERVAL_MS["1m"];
+const pollMs = 3000;
+const discoveryMs = 4 * pollMs;
 const scanMs = INTERVAL_MS["5m"];
 type Store = ReturnType<typeof makeOrderStore>;
 type Analysis = Awaited<ReturnType<typeof analyze>>;
@@ -37,6 +40,7 @@ export function validateEntryRecheckTimer(input: Record<string, unknown>, now: n
   if (input.triggerName !== ENTRY_RECHECK_TRIGGER || !Number.isFinite(at) || at <= 0 || at > now + 5000 || now - at >= INTERVAL_MS["1m"]) {
     throw new AppError("INVALID_ENTRY_RECHECK_TIMER", "入场复查定时事件已过时或触发时间无效。");
   }
+  return at;
 }
 
 async function readWait(store: Store, candle: number): Promise<Wait | null> {
@@ -119,50 +123,85 @@ function touchedExit(wait: Wait, high: number, low: number): FinishReason | unde
 }
 
 export async function runEntryRecheck(options: { env: Env; now: () => number; request: typeof fetch; orderRequest: typeof fetch;
-  deadline: number; tradeResults: TradeResultLog; report: (event: Record<string, unknown>) => void }) {
-  const { env, now, request, orderRequest, deadline, tradeResults, report } = options;
+  deadline: number; pollUntil: number; pause?: (ms: number) => Promise<boolean>;
+  tradeResults: TradeResultLog; report: (event: Record<string, unknown>) => void }) {
+  const { env, now, request, orderRequest, deadline, pollUntil, tradeResults, report,
+    pause = async ms => { await delay(ms); return true; } } = options;
   const store = makeStore(env, now, request);
-  const jobs = await recentWaits(store, closedCandleBoundary(now(), "5m"), 5);
+  let currentCandle = closedCandleBoundary(now(), "5m");
+  const known = new Set<number>();
+  const jobs = new Map<string, Wait>();
+  const results = new Map<string, string>();
+  const providers = new Map<string, RestMarketDataProvider>();
+  const checkedPaths = new Map<string, number>();
+  const checkedStructures = new Map<string, number>();
+  const failures = new Map<string, string>();
+  const rateLimitedUntil = new Map<string, number>();
   let atomic: Promise<void> | undefined;
 
+  async function loadWait(wait: Wait | null) {
+    if (!wait || known.has(wait.candleClosedAt)) return;
+    const resolved = await store.read(outcomePath(wait.analysisId));
+    known.add(wait.candleClosedAt);
+    if (resolved) results.set(wait.analysisId, "resolved");
+    else jobs.set(wait.analysisId, wait);
+  }
+
+  function marketFor(base: string) {
+    let market = providers.get(base);
+    if (!market) {
+      const config = loadConfig({ ...env, MARKET_DATA_MODE: "rest", USE_DETERMINISTIC_MODELS: "true" });
+      market = new RestMarketDataProvider(config, request, now, base, "5m");
+      providers.set(base, market);
+    }
+    return market;
+  }
+
   async function recordFailure(wait: Wait, reason: string) {
+    if (failures.get(wait.analysisId) === reason) return;
     try {
       await store.write(failurePath(wait.analysisId), { schemaVersion: 1, analysisId: wait.analysisId, recordedAt: now(), reason });
+      failures.set(wait.analysisId, reason);
     } catch (error) {
       report({ event: "market_entry_recheck_failure_unavailable", analysisId: wait.analysisId, code: publicError(error).code });
     }
   }
 
   async function resolve(wait: Wait, reason?: FinishReason) {
-    await (atomic ??= store.assertAtomicWrites());
+    await (atomic ??= store.assertAtomicWrites().catch(error => { atomic = undefined; throw error; }));
     const created = await store.create(outcomePath(wait.analysisId), { schemaVersion: 1, analysisId: wait.analysisId,
       state: reason ? "closed" : "attempt", waitUntil: wait.waitUntil, recordedAt: now(), reason });
+    jobs.delete(wait.analysisId);
     if (created && reason) await tradeResults.logOutcome(wait.analysisId, "entry-wait", {
       finalStatus: reason === "wait_expired" ? "expired" : "not_executed", reason, waitUntil: wait.waitUntil,
     });
     return created;
   }
 
-  async function check(wait: Wait) {
-    if (await store.read(outcomePath(wait.analysisId))) return "resolved";
+  async function check(wait: Wait, quoteFor: (base: string) => ReturnType<RestMarketDataProvider["quote"]>) {
     if (now() >= wait.waitUntil) { await resolve(wait, "wait_expired"); return "wait_expired"; }
     const time = deadline - now();
     if (time <= 0) return "budget_exhausted";
-    const config = loadConfig({ ...env, MARKET_DATA_MODE: "rest", USE_DETERMINISTIC_MODELS: "true" });
     const signal = AbortSignal.timeout(time);
-    const market = new RestMarketDataProvider(config, request, now, wait.base, "5m");
+    const market = marketFor(wait.base);
     async function checkPath(mark: number, at: number) {
       if (at < wait.createdAt) throw new AppError("ENTRY_WAIT_STALE_QUOTE", "入场复查报价早于原信号。", 503);
       const { high, low } = await market.markPriceExtremes(symbol, wait.createdAt, at, signal);
       return touchedExit(wait, Math.max(mark, high), Math.min(mark, low));
     }
-    const quote = await market.quote(symbol, signal);
-    const hit = await checkPath(quote.price, quote.time);
-    if (hit) { await resolve(wait, hit); return hit; }
+    const quote = await quoteFor(wait.base);
     const { entry, direction, stopLoss, targets } = wait.proposal;
     const inRange = quote.price >= entry.min && quote.price <= entry.max;
+    const markMinute = closedCandleBoundary(quote.time, "1m");
+    let hit = touchedExit(wait, quote.price, quote.price);
+    if (hit || inRange || checkedPaths.get(wait.analysisId) !== markMinute) {
+      hit = await checkPath(quote.price, quote.time);
+      checkedPaths.set(wait.analysisId, markMinute);
+    }
+    if (hit) { await resolve(wait, hit); return hit; }
     const structureInterval = wait.structure === "swing" ? "1h" : "15m";
-    const newStructure = closedCandleBoundary(now(), structureInterval) > closedCandleBoundary(wait.createdAt, structureInterval);
+    const structureClose = closedCandleBoundary(now(), structureInterval);
+    const newStructure = structureClose > (checkedStructures.get(wait.analysisId) ?? closedCandleBoundary(wait.createdAt, structureInterval));
     if (!inRange && !newStructure) return "waiting";
     const snapshot = await market.snapshot(symbol, signal);
     const freshZone = snapshot.frames.flatMap(frame => frame.zones).find(zone => zone.id === wait.proposal.research.stopZoneId);
@@ -175,6 +214,7 @@ export async function runEntryRecheck(options: { env: Env; now: () => number; re
       if (!(error instanceof AppError) || !error.validation) throw error;
       await resolve(wait, "structure_invalid"); return "structure_invalid";
     }
+    checkedStructures.set(wait.analysisId, structureClose);
     if (!inRange) return "waiting";
     if (!wait.account || autoOrderBase(env) !== wait.base || accountBinding(env) !== wait.account) {
       await resolve(wait, "execution_disabled"); return "execution_disabled";
@@ -184,39 +224,68 @@ export async function runEntryRecheck(options: { env: Env; now: () => number; re
       makeOrderExchange(settings, now, orderRequest), now, report, tradeResults);
     const id = wait.analysisId;
     const side = direction === "long" ? 1 : -1;
-    try {
-      const result = await execution.submitAutomatic({ id, owner: digest("owner"), status: "candidate", direction,
-        min: entry.min, max: entry.max, stop: stopLoss, target: targets[0]!.price, mark: quote.price, expiresAt: wait.waitUntil,
-        decisionSource: "deterministic" }, deadline, async (latest, option) => {
-        const lateHit = await checkPath(Number(latest.mark), latest.markTime);
-        if (lateHit) { await resolve(wait, lateHit); throw new AppError(lateHit, "等待方案已触及失效价位。", 409); }
-        const price = Number(option.price);
-        const risk = (price - stopLoss) * side;
-        if (risk <= 0 || (targets[0]!.price - price) * side + 1e-9 < minimumM2RewardToRisk * risk) {
-          throw new AppError("ENTRY_WAIT_REWARD_TOO_LOW", "对手价对应的预计盈亏比低于 1.5R。", 409);
-        }
-        if (Math.min(wait.waitUntil, deadline) - now() <= 5000 || now() - Math.min(latest.markTime, latest.bookTime) > 3000) {
-          throw new AppError("ENTRY_WAIT_REQUOTE", "入场复查报价已失效或方案已到期。", 409);
-        }
-        if (!await resolve(wait)) throw new AppError("ENTRY_WAIT_ALREADY_RESOLVED", "等待方案已有处理记录。", 409);
-      });
-      return result.state;
-    } catch (error) {
-      const { code } = publicError(error);
-      if (code !== "ENTRY_WAIT_ALREADY_RESOLVED") await recordFailure(wait, code);
-      return code;
-    }
+    const result = await execution.submitAutomatic({ id, owner: digest("owner"), status: "candidate", direction,
+      min: entry.min, max: entry.max, stop: stopLoss, target: targets[0]!.price, mark: quote.price, expiresAt: wait.waitUntil,
+      decisionSource: "deterministic" }, deadline, async (latest, option) => {
+      const lateHit = await checkPath(Number(latest.mark), latest.markTime);
+      if (lateHit) { await resolve(wait, lateHit); throw new AppError(lateHit, "等待方案已触及失效价位。", 409); }
+      const price = Number(option.price);
+      const risk = (price - stopLoss) * side;
+      if (risk <= 0 || (targets[0]!.price - price) * side + 1e-9 < minimumM2RewardToRisk * risk) {
+        throw new AppError("ENTRY_WAIT_REWARD_TOO_LOW", "对手价对应的预计盈亏比低于 1.5R。", 409);
+      }
+      if (Math.min(wait.waitUntil, deadline) - now() <= 5000 || now() - Math.min(latest.markTime, latest.bookTime) > 3000) {
+        throw new AppError("ENTRY_WAIT_REQUOTE", "入场复查报价已失效或方案已到期。", 409);
+      }
+      if (!await resolve(wait)) throw new AppError("ENTRY_WAIT_ALREADY_RESOLVED", "等待方案已有处理记录。", 409);
+    });
+    return result.state;
   }
 
-  const results = [];
-  for (const job of jobs) {
-    if (!job) continue;
-    try { results.push({ analysisId: job.analysisId, result: await check(job) }); }
-    catch (error) {
-      const { code } = publicError(error);
-      await recordFailure(job, code);
-      results.push({ analysisId: job.analysisId, result: code });
+  for (const job of await recentWaits(store, currentCandle, 5)) await loadWait(job);
+  let nextPoll = now();
+  let nextDiscovery = nextPoll + discoveryMs;
+  let markRequests = 0;
+  // Each event owns one minute of samples. An execution in progress can use
+  // the remaining invocation budget. Each invocation uses the same OSS claim.
+  while (now() < pollUntil) {
+    const candle = closedCandleBoundary(now(), "5m");
+    if (candle !== currentCandle) {
+      currentCandle = candle;
+      nextDiscovery = 0;
     }
+    const canDiscover = now() - currentCandle < 3 * INTERVAL_MS["1m"] && !known.has(currentCandle);
+    if (canDiscover && now() >= nextDiscovery) {
+      await loadWait(await readWait(store, currentCandle));
+      nextDiscovery = now() + discoveryMs;
+    }
+    const quotes = new Map<string, ReturnType<RestMarketDataProvider["quote"]>>();
+    const quoteFor = (base: string) => {
+      let quote = quotes.get(base);
+      if (!quote) {
+        quote = marketFor(base).quote(symbol, AbortSignal.timeout(pollMs - 250));
+        quotes.set(base, quote);
+        markRequests++;
+      }
+      return quote;
+    };
+    for (const job of jobs.values()) {
+      if (now() < job.waitUntil && now() < (rateLimitedUntil.get(job.base) ?? 0)) continue;
+      try { results.set(job.analysisId, await check(job, quoteFor)); }
+      catch (error) {
+        const { code } = publicError(error);
+        if (error instanceof AppError && code === "BINANCE_RATE_LIMITED") {
+          rateLimitedUntil.set(job.base, now() + (error.retryAfter ?? 60) * 1000);
+        }
+        if (code !== "ENTRY_WAIT_ALREADY_RESOLVED") await recordFailure(job, code);
+        results.set(job.analysisId, code);
+      }
+    }
+    const time = now();
+    if (!jobs.size && !canDiscover && currentCandle + scanMs >= pollUntil) break;
+    // Skip elapsed ticks if an API call or the order validation took longer.
+    nextPoll += Math.max(1, Math.floor((time - nextPoll) / pollMs) + 1) * pollMs;
+    if (nextPoll >= pollUntil || !await pause(nextPoll - time)) break;
   }
-  return results;
+  return { results: [...results].map(([analysisId, result]) => ({ analysisId, result })), markRequests };
 }
