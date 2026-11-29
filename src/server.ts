@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { AppError, exceptionChain, publicError } from "./errors.js";
 import { gatewayClaims, TOKEN_HEADER } from "./auth.js";
 import { loadConfig, type Config, type Env } from "./config.js";
-import { RestMarketDataProvider } from "./market.js";
+import { INTERVAL_MS, RestMarketDataProvider } from "./market.js";
 import { WebSocketMarketDataProvider } from "./websocket-market.js";
 import { analyze, type AnalysisStage, type Model } from "./analysis.js";
 import type { MarketDataProvider, Snapshot, Style } from "./types.js";
@@ -47,9 +47,11 @@ async function body(req: IncomingMessage, ramProbe = false): Promise<Record<stri
   } catch (error) { throw new AppError("INVALID_REQUEST", "请求体必须为 JSON 对象。", 400, undefined, undefined, { cause: error }); }
 }
 function health() { return { status: "ok", service: "binance-market-signal", codeVersion: SOURCE_COMMIT, nodeMajor: Number(process.versions.node.split(".")[0]) }; }
-export function makeServer({ env = process.env, provider, model, now = Date.now, logger = console, orderFetch = fetch, analysisFetch = fetch }: {
+export function makeServer({ env = process.env, provider, model, now = Date.now, logger = console, orderFetch = fetch, analysisFetch = fetch,
+  entryRecheckPause }: {
   env?: Env; provider?: MarketDataProvider; model?: Model; now?: () => number;
   logger?: Pick<Console, "info" | "error">; orderFetch?: typeof fetch; analysisFetch?: typeof fetch;
+  entryRecheckPause?: (ms: number) => Promise<boolean>;
 } = {}) {
   let config: Config | undefined;
   let orderConfig: OrderConfig | undefined;
@@ -162,11 +164,12 @@ export function makeServer({ env = process.env, provider, model, now = Date.now,
         if (timerEvent && input.triggerName === ENTRY_RECHECK_TRIGGER) {
           isOrder = true;
           orderAction = "entry_recheck";
-          validateEntryRecheckTimer(input, now());
-          const results = await runEntryRecheck({ env, now, request: analysisFetch, orderRequest: orderFetch,
-            deadline: startedAt + 55_000, tradeResults, report: event => logger.info(JSON.stringify({ requestId, ...event })) });
-          logger.info(JSON.stringify({ event: "market_entry_rechecked", requestId, results }));
-          send(200, { requestId, results }); return;
+          const triggeredAt = validateEntryRecheckTimer(input, now());
+          const result = await runEntryRecheck({ env, now, request: analysisFetch, orderRequest: orderFetch,
+            pollUntil: triggeredAt + INTERVAL_MS["1m"], deadline: startedAt + 110_000, pause: entryRecheckPause,
+            tradeResults, report: event => logger.info(JSON.stringify({ requestId, ...event })) });
+          logger.info(JSON.stringify({ event: "market_entry_rechecked", requestId, ...result }));
+          send(200, { requestId, ...result }); return;
         }
         throw new AppError("UNAUTHORIZED", "分析请求需要 X-JWT-Token。", 401);
       }
