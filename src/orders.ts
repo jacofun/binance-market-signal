@@ -5,7 +5,7 @@ import { assertQuote, demoOrderPrices, orderOption, type OrderKind } from "./ord
 import type { ExchangeOrder, OrderExchange } from "./order-binance.js";
 import type { OrderStore } from "./order-oss.js";
 import { isProtectedIntent, makeProtectedExecution, pendingEntryMs, supportsExits, type ProtectedDraft } from "./order-execution.js";
-import type { TradeResultLog } from "./trade-result-log.js";
+import type { readTradeSettlement, TradeResultLog } from "./trade-result-log.js";
 
 interface Reservation { kind: OrderKind; clientId: string }
 interface Outcome extends ExchangeOrder { checkedAt: number; reason?: string }
@@ -16,13 +16,21 @@ const alreadySent = () => new AppError("ORDER_ALREADY_RESERVED", "本次研究�
 const invalidRequest = () => new AppError("INVALID_ORDER_REQUEST", "订单请求参数无效。", 400);
 
 export function makeOrders(config: OrderConfig, store: OrderStore, exchange: OrderExchange, now: () => number,
-  report: (event: Record<string, unknown>) => void, tradeResults?: TradeResultLog) {
+  report: (event: Record<string, unknown>) => void, tradeResults?: TradeResultLog,
+  settlementFor?: (id: string) => ReturnType<typeof readTradeSettlement>) {
   const execution = makeProtectedExecution(config, store, exchange, now, report, tradeResults);
   const path = (owner: string, id: string) => `attempts/${owner}/${id}`;
   async function status(owner: string, analysisId: string) {
     const key = path(owner, analysisId);
     const value = await store.read(`${key}/intent.json`);
-    if (isProtectedIntent(value)) return execution.inspect(value);
+    if (isProtectedIntent(value)) {
+      const outcome = await execution.inspect(value);
+      if (settlementFor && value.decisionSource === "deterministic" && outcome.protection.state === "closed" && Number(outcome.executedQty) > 0) {
+        const settlement = await Promise.resolve().then(() => settlementFor(analysisId)).catch(() => undefined);
+        return { ...outcome, settlement };
+      }
+      return outcome;
+    }
     const reservation = value as Reservation | null;
     if (!reservation) return { state: "not_recorded", analysisId, mode: config.mode };
     const outcome = await store.read(`${key}/result.json`) as Outcome | null;

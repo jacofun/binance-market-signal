@@ -12,7 +12,7 @@ const closingSide = (side: PositionSide) => side === "LONG" ? "SELL" : "BUY";
 const protectionType = (leg: ProtectionLeg) => leg === "stop" ? "STOP_MARKET" : "TAKE_PROFIT_MARKET";
 export interface ExchangeOrder {
   state: "accepted" | "rejected" | "unknown";
-  exchangeStatus?: string; childStatus?: string; childOrderId?: string; executedQty?: string; avgPrice?: string;
+  exchangeStatus?: string; orderId?: string; childStatus?: string; childOrderId?: string; executedQty?: string; avgPrice?: string;
   updatedAt?: number;
   exchangeCode?: number; upstreamStatus?: number; reason?: string;
 }
@@ -28,9 +28,20 @@ export interface OrderExchange {
   findProtection(side: PositionSide, leg: ProtectionLeg, trigger: string, clientId: string): Promise<string | null>;
   cancelProtection(clientId: string): Promise<void>;
   query(kind: OrderKind, clientId: string): Promise<ExchangeOrder>;
+  protectionOrderId(side: PositionSide, leg: ProtectionLeg, trigger: string, clientId: string): Promise<string | undefined>;
+  tradeFills(startTime: number, endTime: number): Promise<TradeFill[]>;
+  fundingFlows(from: number, to: number): Promise<FundingFlow[]>;
 }
 
+export interface TradeFill {
+  id: string; orderId: string; side: "BUY" | "SELL"; positionSide: "BOTH" | PositionSide;
+  price: string; quantity: string; commission: string; commissionAsset: string; realizedPnl: string; time: number;
+}
+export interface FundingFlow { id: string; time: number; amount: string; asset: string }
+
 const id = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) || typeof v === "string") && /^[1-9]\d{0,18}$/.test(String(v)) ? String(v) : undefined;
+const signedDecimal = (v: unknown): v is string => typeof v === "string" && DECIMAL.test(v.replace(/^-/, ""));
+const assetCode = (v: unknown): v is string => typeof v === "string" && /^[A-Z0-9]{1,16}$/.test(v);
 const status = (v: unknown) => typeof v === "string" && /^[A-Z_]{2,32}$/.test(v) ? v : undefined;
 function decimal(value: unknown, allowZero = false): value is string {
   return typeof value === "string" && DECIMAL.test(value) && (allowZero || Number(value) > 0);
@@ -44,7 +55,8 @@ function parseOrder(data: unknown, clientId: string, algo: boolean): ExchangeOrd
   const exchangeStatus = status(data[algo ? "algoStatus" : "status"]);
   if (!exchangeStatus) throw invalid();
   return { state: "accepted", exchangeStatus, ...(!algo && decimal(data.executedQty, true) ? { executedQty: data.executedQty } : {}),
-    ...(!algo && decimal(data.avgPrice, true) ? { avgPrice: data.avgPrice } : {}), ...(!algo ? orderUpdate(data.updateTime) : {}) };
+    ...(!algo && decimal(data.avgPrice, true) ? { avgPrice: data.avgPrice } : {}),
+    ...(!algo ? { orderId: id(data.orderId), ...orderUpdate(data.updateTime) } : {}) };
 }
 
 export function makeOrderExchange(config: OrderConfig, now: () => number, fetchImpl = fetch): OrderExchange {
@@ -143,6 +155,34 @@ export function makeOrderExchange(config: OrderConfig, now: () => number, fetchI
   }
   return {
     rules, quote, assertFlat,
+    async tradeFills(startTime, endTime) {
+      const limit = 500;
+      const rows = await call("/fapi/v1/userTrades",
+        { ...bySymbol, startTime: String(startTime), endTime: String(endTime), limit: String(limit) }, true);
+      if (!Array.isArray(rows) || rows.length >= limit) throw invalid();
+      return rows.map(row => {
+        if (!object(row) || row.symbol !== SYMBOL || !id(row.id) || !id(row.orderId) ||
+          (row.side !== "BUY" && row.side !== "SELL") ||
+          (row.positionSide !== "BOTH" && row.positionSide !== "LONG" && row.positionSide !== "SHORT") ||
+          !decimal(row.price) || !decimal(row.qty) || !signedDecimal(row.commission) || !signedDecimal(row.realizedPnl) ||
+          !assetCode(row.commissionAsset) || !orderUpdate(row.time).updatedAt) throw invalid();
+        return { id: id(row.id)!, orderId: id(row.orderId)!, side: row.side, positionSide: row.positionSide,
+          price: row.price, quantity: row.qty, commission: row.commission, commissionAsset: row.commissionAsset,
+          realizedPnl: row.realizedPnl, time: Number(row.time) };
+      });
+    },
+    async fundingFlows(from, to) {
+      const limit = 100;
+      const rows = await call("/fapi/v1/income", { ...bySymbol, incomeType: "FUNDING_FEE",
+        startTime: String(from), endTime: String(to), limit: String(limit) }, true);
+      if (!Array.isArray(rows) || rows.length >= limit) throw invalid();
+      return rows.map(row => {
+        if (!object(row) || row.symbol !== SYMBOL || row.incomeType !== "FUNDING_FEE" || !id(row.tranId) ||
+          !signedDecimal(row.income) || !assetCode(row.asset) || !orderUpdate(row.time).updatedAt ||
+          Number(row.time) < from || Number(row.time) > to) throw invalid();
+        return { id: id(row.tranId)!, time: Number(row.time), amount: row.income, asset: row.asset };
+      });
+    },
     async position(side, maxQuantity) {
       const current = await positions();
       const row = current.find(item => item.positionSide === side);
@@ -199,6 +239,15 @@ export function makeOrderExchange(config: OrderConfig, now: () => number, fetchI
       try {
         return readProtection(await call("/fapi/v1/algoOrder", { clientAlgoId: clientId }, true), side, leg, trigger, clientId);
       } catch (error) { if (hasCode(error, -2013, -2011)) return null; throw error; }
+    },
+    async protectionOrderId(side, leg, trigger, clientId) {
+      try {
+        const data = await call("/fapi/v1/algoOrder", { clientAlgoId: clientId }, true);
+        const state = readProtection(data, side, leg, trigger, clientId);
+        const orderId = object(data) ? id(data.actualOrderId) : undefined;
+        if (state === "FINISHED" && !orderId) throw invalid();
+        return orderId;
+      } catch (error) { if (hasCode(error, -2013, -2011)) return undefined; throw error; }
     },
     async cancelProtection(clientId) {
       try { await call("/fapi/v1/algoOrder", { clientAlgoId: clientId }, true, "DELETE"); }

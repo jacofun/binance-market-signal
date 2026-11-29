@@ -73,6 +73,31 @@ export function makeTradeResultLog(env: Env, now: () => number, request: typeof 
 
 export type TradeResultLog = ReturnType<typeof makeTradeResultLog>;
 
+export async function readTradeSettlement(store: Pick<OrderStore, "read">, analysisId: string) {
+  const path = `${tradeResultPrefix}/outcomes/${analysisId}`;
+  const valid = (value: unknown): value is Record<string, unknown> => object(value) && value.schemaVersion === 1 &&
+    value.recordType === "trade_settlement" && value.analysisId === analysisId;
+  const verified = await store.read(`${path}/settlement.json`).catch(() => null);
+  const number = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
+  if (valid(verified) && verified.state === "verified" && number(verified.avgExitPrice) !== null && number(verified.exitTime) !== null &&
+    ["take_profit", "stop_loss", "manual_or_external", "mixed"].some(type => verified.exitType === type)) {
+    const excursion = object(verified.markPriceExcursions) ? verified.markPriceExcursions : {};
+    const commission = Array.isArray(verified.commission) ? verified.commission.flatMap(fee =>
+      object(fee) && typeof fee.asset === "string" && /^[A-Z0-9]{1,16}$/.test(fee.asset) && typeof fee.amount === "number" &&
+      Number.isFinite(fee.amount) ? [{ asset: fee.asset, amount: fee.amount }] : []).slice(0, 12) : [];
+    return { state: "verified" as const, exitType: verified.exitType as string, exitTime: number(verified.exitTime),
+      avgEntryPrice: number(verified.avgEntryPrice), avgExitPrice: number(verified.avgExitPrice), holdingDurationMs: number(verified.holdingDurationMs),
+      grossRealizedPnlUsdt: number(verified.grossRealizedPnlUsdt), netRealizedPnlUsdt: number(verified.netRealizedPnlUsdt),
+      netR: number(verified.netR), commission, fundingUsdt: number(verified.fundingUsdt),
+      netWithFundingUsdt: number(verified.netWithFundingUsdt), netWithFundingR: number(verified.netWithFundingR),
+      mfePriceDistance: number(excursion.mfePriceDistance), maePriceDistance: number(excursion.maePriceDistance) };
+  }
+  const unresolved = await store.read(`${path}/settlement-unverified.json`).catch(() => null);
+  if (valid(unresolved) && unresolved.state === "unverified" && typeof unresolved.reason === "string" &&
+    /^[a-zA-Z_]{1,80}$/.test(unresolved.reason)) return { state: "unverified" as const, reason: unresolved.reason };
+  return { state: "pending" as const };
+}
+
 export async function readAutomaticExecution(store: Pick<OrderStore, "read">, analysisId: string) {
   // Prefer a resolved or recovered outcome over the initial IOC submission.
   const phases = ["terminal", "closure", "recovery", "submission", "analysis"] as const;
@@ -100,7 +125,8 @@ export async function readAutomaticExecution(store: Pick<OrderStore, "read">, an
   else if (executedQty !== undefined && (record.finalStatus === "expired" || record.finalStatus === "cancelled")) state = "unfilled";
   else if (reasonCode === "entry_never_reserved" || record.phase === "analysis" &&
     (record.finalStatus === "not_executed" || record.finalStatus === "expired")) state = "blocked";
-  return { state, reasonCode, message, clientId, exchangeStatus, executedQty, requestedQty, protection, exchangeCode };
+  const settlement = protection === "closed" && Number(executedQty) > 0 ? await readTradeSettlement(store, analysisId) : undefined;
+  return { state, reasonCode, message, clientId, exchangeStatus, executedQty, requestedQty, protection, exchangeCode, settlement };
 }
 
 export function closedTradeOutcome(entry: ExchangeOrder,

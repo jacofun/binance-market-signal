@@ -151,6 +151,25 @@ export class RestMarketDataProvider implements MarketDataProvider {
     const minute = INTERVAL_MS["1m"];
     const count = (last - first) / minute + 1;
     if (count < 1 || count > 20) throw badData();
+    return this.fetchMarkPriceExtremes(symbol, first, through, count, signal);
+  }
+  async holdingMarkPriceExtremes(symbol: string, entry: number, exit: number, signal: AbortSignal) {
+    const minute = INTERVAL_MS["1m"];
+    const from = Math.ceil(entry / minute) * minute;
+    const to = Math.floor(exit / minute) * minute;
+    const minutes = (to - from) / minute;
+    if (minutes < 1 || minutes > 1440) return null;
+    let high = -Infinity, low = Infinity;
+    for (let first = from; first < to; first += 500 * minute) {
+      const end = Math.min(first + 500 * minute, to);
+      const bars = await this.fetchMarkPriceExtremes(symbol, first, end - 1, (end - first) / minute, signal);
+      high = Math.max(high, bars.high);
+      low = Math.min(low, bars.low);
+    }
+    return { from, to, minutes, high, low };
+  }
+  private async fetchMarkPriceExtremes(symbol: string, first: number, through: number, count: number, signal: AbortSignal) {
+    const minute = INTERVAL_MS["1m"];
     const raw = await this.get("/fapi/v1/markPriceKlines", { symbol, interval: "1m", startTime: String(first),
       endTime: String(through), limit: String(count) }, signal);
     if (!Array.isArray(raw) || raw.length !== count) throw badData();

@@ -270,7 +270,26 @@ CI编译并将约数十KB的代码ZIP直接上传FC，不依赖北京OSS；校�
 | `decisions/<analysisId>.json` | 手动和定时确定性分析的决策记录，包含请求和扫描编号、时间、代码与规则版本、完整 M1/M2 输出、报价复核结论，以及当时的行情快照。包含 M1 未触发和额度已用完的收盘，定时重复调用只留一条。快照保留结构区、指标和各周期原始收盘 K 线，供后续人工或离线模型回放、修改规则及比较新旧规则。 |
 | `outcomes/<analysisId>/<phase>.json` | 分析跳过或失效记录、委托回报、保护恢复观察，以及确认的终局。`entry-wait.json` 记录等待方案未开仓时的关闭原因。`finalStatus` 取 `win`、`loss`、`breakeven`、`expired`、`cancelled`、`not_executed` 或 `null`。待提交的手动草稿可按 `validUntil` 判断是否过期，之后执行的订单由单独的回报关联。 |
 
-保护恢复在可核对开仓和保护退出成交数量一致时，依据币安成交均价记录退出价、估算的毛已实现盈亏和 R 倍数，费用与资金费未计入。成交订单的更新时间齐全时记录退出时间和持有时长。手动平仓或成交证据不足的退出保留 `finalStatus: null`，不以行情触及目标或止损替代真实成交。分析及委托照常处理，OSS 日志写入失败单独记录 `trade_result_log_failed`。
+保护恢复照常在确认仓位归零后清理保护单并释放订单锁。现有 `terminal.json` / `closure.json` 保留当时订单层的回报和估算值。成交对账另行运行，旧记录不会被覆盖。
+
+### 平仓成交对账
+
+在同一 FC 函数一次性创建并启用 `market-trade-reconcile` 定时触发器，Cron 为 `45 */5 * * * *`，使用 FC 默认定时事件。部署流程校正已有触发器并保留其启用状态。沿用现有币安实盘或测试网 API 凭据、OSS 订单存储与分析归档配置，无新增环境变量。
+
+| 路径 | 用途 |
+| --- | --- |
+| 订单存储 `<mode>/reconciliation-v1/queue/` | 平仓后登记任务。运行账号需要此精确前缀内的 GetObject、PutObject、DeleteObject，以及限制到同一前缀的桶级 `oss:ListObjects`。`<mode>` 前包含现有订单 OSS 前缀，默认 `private/market-signal-orders/v1`。 |
+| 订单存储 `<mode>/reconciliation-v1/evidence/<analysisId>.json` | 保存逐笔成交、订单号及用于核对的资金费明细。需要 GetObject 和 PutObject。此目录仅用于私有审计，不应通过 CDN 暴露。 |
+| 分析归档 `records/trade-results/v1/outcomes/<analysisId>/settlement.json` | 对账后的汇总。沿用已有归档读取和写入权限。归档桶需支持原子防覆盖写入，核对版本控制时使用现有桶级 `oss:GetBucketVersioning`。 |
+| 同目录 `settlement-unverified.json` | 重试后仍无法完整归属成交时的原因。后续补账成功以 `settlement.json` 为准。 |
+
+对账通过币安签名只读接口取得开仓单逐笔成交、保护子单编号和该持仓窗口内的成交明细，核对开平数量后归档。分批、手动或外部平仓按可唯一归属的成交计算。遇到同方向外部加仓、缺少相关成交或达到单次最多 499 笔的查询上限，保留待核实。单笔持仓窗口支持小于 7 天的精确对账。重复任务按分析编号和成交编号去重。每次最多检查四个队列对象，失败任务按 5、15、60、240、720 分钟顺延。
+
+`settlement.json` 中的 `grossRealizedPnlUsdt` 取逐笔已实现盈亏合计。扣除开平仓手续费得到 `netRealizedPnlUsdt`，异币种手续费保留原币种，受影响的净值留空。资金费仅在可唯一归属并核实流水时计入 `netWithFundingUsdt`。R 的分母为实际成交量乘以开仓均价到原始止损的距离。记录同时包含退出类型、计划价到成交价的滑点、持仓时长和完成区间内的 1m 标记价最大有利及不利波动，最多回看 24 小时的完整分钟。单次资金费或标记价补充证据不足时保留已核对成交，缺失指标留空。
+
+补录旧交易使用同一 FC 的 **RAM 事件调用**。例如以事件 `{"action":"reconcile-trade-results","analysisIds":["9e7f7e98-4634-4044-88f0-a6b4cb76c73d"]}` 重新排队。每次支持 1–20 条同一订单环境和账户的既有已平仓分析。合并后先通过测试网验证对账，再按需补录旧交易。在归档缺少队列登记或队列写入失败时，也可用该事件补录。
+
+研究导出继续使用清单里的 `analysisIds` 关联 `decisions/<analysisId>.json` 和相应 `settlement.json`。优先以已核实的净结果统计真实成交绩效。M1 未触发、M2 无方案或委托未成交的样本继续保留，用原行情回放或 4h、12h、24h 复盘评估，不填入实际盈亏。自动扫描详情和查单页面展示核实状态、真实退出及相关汇总。
 
 站点所有者可在「交易日志 → 自动扫描」导出研究清单。`POST /scans` 的 `version: 5` 为已有决策日志的自动扫描返回 `exportAnalysisId`，包括 M1 未触发和达到每日额度的记录。以 `action: "export"` 提交最多 100 个 `analysisIds`，或提交相差不超过 7 天的毫秒时间戳 `from`、`to`。时间区间按北京时间输入，包含两端的 K 线收盘。云函数检查日志可用性，告知跳过数量。
 

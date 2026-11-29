@@ -1,7 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 import type { loadOssConfig } from "./oss-config.js";
 import { AppError } from "./errors.js";
-import { boundedJson, boundedJsonLines } from "./http.js";
+import { boundedJson, boundedJsonLines, boundedText } from "./http.js";
 
 export interface OrderStore {
   assertAtomicWrites(): Promise<void>;
@@ -17,6 +17,7 @@ export function makeOrderStore(config: OssConfig, now: () => number, fetchImpl =
   exists(path: string): Promise<boolean>;
   appendJsonLineAt(path: string, value: unknown, position: number): Promise<number | null>;
   readJsonLines(path: string, limit: number): Promise<unknown[]>;
+  listKeys(prefix: string, limit: number): Promise<string[]>;
 } {
   const storageCode = `${domain}_STORAGE_UNAVAILABLE`;
   const label = domain === "SCAN" ? "扫描记录" : "订单";
@@ -68,6 +69,19 @@ export function makeOrderStore(config: OssConfig, now: () => number, fetchImpl =
   }
   return {
     appendJsonLineAt,
+    async listKeys(prefix, limit) {
+      // Reconciliation keys contain only ASCII letters, digits, /, hyphens, underscores and dots.
+      const fullPrefix = `${config.prefix}/${prefix}`;
+      const query = `list-type=2&max-keys=${limit}&prefix=${encodeURIComponent(fullPrefix)}`;
+      const response = await request("GET", "", undefined, query);
+      if (!response.ok) { await response.body?.cancel(); throw unavailable(response); }
+      const xml = await boundedText(response, 32 * 1024, storageCode);
+      if (!/<ListBucketResult\b[^>]*>[\s\S]*<\/ListBucketResult>\s*$/.test(xml)) {
+        throw new AppError(storageCode, "OSS 队列列表响应无效。", 503);
+      }
+      return [...xml.matchAll(/<Key>([^<]+)<\/Key>/g)].map(match => match[1]!)
+        .filter(key => key.startsWith(fullPrefix)).map(key => key.slice(config.prefix.length + 1));
+    },
     async exists(path) {
       const response = await request("HEAD", path);
       await response.body?.cancel().catch(() => {});

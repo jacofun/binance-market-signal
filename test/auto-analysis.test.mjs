@@ -11,6 +11,7 @@ const storage = "/private/market-signal-auto-analysis/v1/BTCUSDT/slots";
 const legacy = "/private/market-signal-scanner/v1/BTCUSDT";
 const archive = "/private/.trading/owner/market-signals";
 const tradeLogs = `${archive}/records/trade-results/v1`;
+const reconcileQueue = "/private/market-signal-orders/v1/demo/reconciliation-v1/queue/";
 const archiveRecord = key => key.startsWith(`${archive}/records/`) && !key.startsWith(tradeLogs);
 const demoHost = "demo-fapi.binance.com";
 const scanId = "f33b92e5-7ade-471a-b3c4-d638b5e1b542";
@@ -44,6 +45,7 @@ async function testServer(t, limit, state = { now: NOW + 5000 }, objects = new M
       if (state.rejectQuota && url.pathname.startsWith(storage)) return new Response(null, { status: 503, headers: ossHeaders });
       if (state.rejectArchive && url.pathname.includes("/review-queue/")) return new Response(null, { status: 403, headers: ossHeaders });
       if (state.rejectTradeLogs && url.pathname.startsWith(tradeLogs)) return new Response(null, { status: 403, headers: ossHeaders });
+      if (state.rejectReconciliationQueue && url.pathname.startsWith(reconcileQueue)) return new Response(null, { status: 503, headers: ossHeaders });
       if (options.method === "HEAD") return new Response(null, { status: current === undefined ? 404 : 200, headers: ossHeaders });
       if (options.method === "POST") {
         const length = Buffer.byteLength(current ?? "");
@@ -95,14 +97,31 @@ async function testServer(t, limit, state = { now: NOW + 5000 }, objects = new M
     const url = new URL(input);
     if (url.search === "?versioning") return new Response("<VersioningConfiguration/>");
     if (url.hostname.endsWith(".aliyuncs.com")) {
+      if (url.searchParams.get("list-type") === "2") {
+        const prefix = "/" + url.searchParams.get("prefix");
+        assert.equal(prefix, reconcileQueue);
+        const keys = [...objects.keys()].filter(path => path.startsWith(prefix)).sort().slice(0, Number(url.searchParams.get("max-keys")));
+        return new Response("<ListBucketResult>" + keys.map(key => `<Contents><Key>${key.slice(1)}</Key></Contents>`).join("") + "</ListBucketResult>");
+      }
       if (options.method === "DELETE") {
-        assert.match(url.pathname, /locks\/btcusdt\.json$/);
+        assert.ok(url.pathname.endsWith("/locks/btcusdt.json") || url.pathname.startsWith(reconcileQueue));
         objects.delete(url.pathname);
         return new Response(null, { status: 204 });
       }
       return analysisFetch(input, options);
     }
     assert.equal(url.hostname, demoHost);
+    if (url.pathname.endsWith("/userTrades")) {
+      assert.equal(options.method, "GET");
+      assert.ok(url.searchParams.has("signature"));
+      assert.ok(Number(url.searchParams.get("startTime")) < Number(url.searchParams.get("endTime")));
+      return Response.json(state.fills ?? []);
+    }
+    if (url.pathname.endsWith("/income")) {
+      assert.equal(options.method, "GET");
+      assert.equal(url.searchParams.get("incomeType"), "FUNDING_FEE");
+      return Response.json(state.funding ?? []);
+    }
     if (url.pathname.endsWith("/exchangeInfo")) {
       const lot = { minQty: "0.001", maxQty: "20", stepSize: "0.001" };
       return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", status: "TRADING",
@@ -493,6 +512,7 @@ test("trade results join IOC submission to a reconciled protective fill", async 
   const target = [...app.protection.values()].find(leg => leg.orderType === "TAKE_PROFIT_MARKET");
   Object.assign(target, { algoStatus: "FINISHED", actualOrderId: "62" });
   app.state.closed = app.state.now + 30000;
+  app.state.rejectReconciliationQueue = true;
   app.state.now += 60000;
   assert.equal((await app.recover()).data.protection.state, "closed");
   const terminal = app.outcome(analysisId, "terminal");
@@ -505,6 +525,60 @@ test("trade results join IOC submission to a reconciled protective fill", async 
   assert.equal(terminal.holdingDurationMs, 30000);
   assert.equal(terminal.exits[0].orderId, "62");
   assert.ok(terminal.rMultiple > 0);
+  assert.ok(app.logs.some(event => event.event === "trade_reconciliation_enqueue_failed"));
+  assert.ok([...app.objects.keys()].every(path => !path.endsWith("/locks/btcusdt.json")));
+});
+
+test("the isolated timer retries, backfills and publishes a complete trade without submitting orders", async t => {
+  const app = await testServer(t, "1", { now: NOW + 5000, autoOrder: true, execution: true, entryQty: "0.003", exitQty: "0.003" });
+  await app.recover();
+  const entryTime = app.state.now;
+  const run = await app.invoke();
+  const target = [...app.protection.values()].find(leg => leg.orderType === "TAKE_PROFIT_MARKET");
+  Object.assign(target, { algoStatus: "FINISHED", actualOrderId: "62" });
+  app.state.closed = entryTime + 4 * 60000;
+  app.state.now += 5 * 60000;
+  await app.recover();
+  assert.ok([...app.objects.keys()].every(path => !path.endsWith("/locks/btcusdt.json")));
+  const status = async () => (await app.execution(run)).data.execution.settlement;
+  assert.equal((await status()).state, "pending");
+  // An older trade has no queue record until a RAM invocation registers it.
+  for (const key of app.objects.keys()) if (key.startsWith(reconcileQueue)) app.objects.delete(key);
+  const backfill = { action: "reconcile-trade-results", analysisIds: [run.analysisId] };
+  const fcHeaders = { "x-fc-control-path": "/invoke", "x-fc-request-id": "test-trigger" };
+  assert.equal((await app.post("/invoke", backfill)).http, 404);
+  const queued = await app.post("/invoke", backfill, fcHeaders);
+  assert.deepEqual(queued.data.records, [{ analysisId: run.analysisId, status: "queued" }]);
+  app.state.now += 2 * 60000;
+  assert.equal((await app.timer("market-trade-reconcile", app.state.now - 181000)).http, 400);
+  assert.equal((await app.timer("market-trade-reconcile")).data.processed, 0);
+  assert.equal((await status()).state, "pending");
+  const row = { symbol: "BTCUSDT", positionSide: "LONG", realizedPnl: "0", commissionAsset: "USDT" };
+  app.state.fills = [
+    { ...row, id: 7, orderId: 45, side: "BUY", qty: "0.003", price: "10000.1", time: entryTime, commission: "0.02" },
+    { ...row, id: 8, orderId: 62, side: "SELL", qty: "0.001", price: "10150.1", time: app.state.closed - 12000, commission: "0.01", realizedPnl: "0.15" },
+    { ...row, id: 9, orderId: 62, side: "SELL", qty: "0.002", price: "10140.1", time: app.state.closed, commission: "0.03", realizedPnl: "0.28" },
+  ];
+  app.state.funding = [{ symbol: "BTCUSDT", incomeType: "FUNDING_FEE", tranId: 7, time: entryTime + 60000, income: "-0.01", asset: "USDT" }];
+  app.state.markHigh = 10150;
+  app.state.markLow = 9980;
+  app.state.now += 5 * 60000;
+  assert.equal((await app.timer("market-trade-reconcile")).data.processed, 1);
+  const saved = app.outcome(run.analysisId, "settlement");
+  assert.equal(saved.state, "verified");
+  assert.equal(saved.grossRealizedPnlUsdt, 0.43);
+  assert.equal(saved.netRealizedPnlUsdt, 0.37);
+  assert.equal(saved.netWithFundingUsdt, 0.36);
+  assert.equal(saved.exitType, "take_profit");
+  assert.equal(saved.holdingDurationMs, 4 * 60000);
+  assert.equal(saved.markPriceExcursions.minutes, 3);
+  assert.equal(saved.entryOrderId, undefined);
+  assert.equal((await status()).state, "verified");
+  const auditKey = [...app.objects.keys()].find(key => key.includes("/reconciliation-v1/evidence/"));
+  assert.deepEqual(JSON.parse(app.objects.get(auditKey)).evidence.exits.map(row => row.id), ["8", "9"]);
+  assert.equal((await app.timer("market-trade-reconcile")).data.processed, 0);
+  assert.ok([...app.objects.keys()].every(path => !path.startsWith(reconcileQueue)));
+  assert.equal(app.submissions.length, 3);
 });
 
 test("zero-fill IOC is expired and trade log outages do not block execution", async t => {
