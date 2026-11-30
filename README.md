@@ -2,7 +2,7 @@
 
 新加坡（`ap-southeast-1`）阿里云 FC 自定义运行时服务。Node.js 24 / Debian 12，监听 `0.0.0.0:9000`，适配 0.35 vCPU、512 MB 内存、10 GB 临时磁盘。TypeScript 编译为 JavaScript，部署包没有运行时第三方依赖。
 
-主链路通过 REST 获取币安行情，由 M1 评估已收盘 K 线，M1 触发后由 M2 构建方案，再做结构校验和标记价复核。手动分析和符合条件的自动分析使用 V4 数据契约。日志保留请求编号、状态、耗时和经白名单过滤的诊断字段。自动分析归档包含本次快照使用的 K 线。
+BTCUSDT 定时分析通过 REST 获取币安已收盘行情，识别 15 分钟波段，再由冻结 TCN 打分并生成 ATR 委托方案。手动规则分析由 M1 评估、M2 定价，再做结构校验和标记价复核。手动分析和符合条件的自动分析使用 V4 数据契约。日志保留请求编号、状态、耗时和经白名单过滤的诊断字段。自动分析归档包含本次快照使用的 K 线。
 
 ## 接口
 
@@ -37,7 +37,7 @@ X-JWT-Token: Bearer <北京现有接口签发的交易JWT>
 
 ## FC 环境变量
 
-FC 统一使用同域名的原生 JWT 策略，与同步函数复用同一凭证。**不需要任何 SIGNAL_JWT_*、SIGNAL_AUTH_MODE 或 SYNC_JWT_* 环境变量，旧值不再读取。** 下列配置使用默认 M1/M2 分析。手动百炼比较需单独设 `USE_DETERMINISTIC_MODELS=false`，并配置对应地域的百炼密钥和模型。
+FC 统一使用同域名的原生 JWT 策略，与同步函数复用同一凭证。**不需要任何 SIGNAL_JWT_*、SIGNAL_AUTH_MODE 或 SYNC_JWT_* 环境变量，旧值不再读取。** 下列配置使用默认的手动 M1/M2 分析。手动百炼比较需单独设 `USE_DETERMINISTIC_MODELS=false`，并配置对应地域的百炼密钥和模型。
 
 ```json
 {
@@ -110,8 +110,8 @@ CDN 的业务 POST 使用已开启原生 JWT 且覆盖业务路径的 FC 自定�
 
 ### V4 数据契约
 
-- `schemaVersion=4`。波段版规则分析标记为 `deterministic-m1-m2-v4-swing`，自动 5m 扫描使用 `deterministic-m1-m2-v4-swing-5m`。手动百炼比较提示词标记为 `market-research-v4-volume-timing-v8`。保留 `opportunity`、`market.chart`、历史解析和当前 JWT 接口。
-- 手动和自动分析共用收盘等待与重试机制。每次分析核对 4h、1h、15m 的最新应收盘时间，自动分析另核对 5m，必要时重试，仍未发布则返回 `MARKET_CANDLE_NOT_READY`。取数期间跨过触发周期的新收盘边界时重新构建快照。模型输入的 `latestClosedAt` 表示各周期最后一根的收盘边界，每根 K 线仍以开盘时间标识。
+- `schemaVersion=4`。波段版规则分析标记为 `deterministic-m1-m2-v4-swing`，自动 15m 分析使用 `tcn-swing-btcusdt-36h-3r-2026-01-01`。历史自动 5m 归档保留原版本标记。手动百炼比较提示词标记为 `market-research-v4-volume-timing-v8`。保留 `opportunity`、`market.chart`、历史解析和当前 JWT 接口。
+- 手动和自动分析共用收盘等待与重试机制。每次分析核对 4h、1h、15m 的最新应收盘时间，必要时重试，仍未发布则返回 `MARKET_CANDLE_NOT_READY`。取数期间跨过触发周期的新收盘边界时重新构建快照。模型输入的 `latestClosedAt` 表示各周期最后一根的收盘边界，每根 K 线仍以开盘时间标识。
 - `market.frames` 保留各周期的趋势、ATR 百分比、波动状态、最近 5 根量价细节及 5/20/50 根阶段统计。RVOL20 以此前 20 根均量为分母，CLV 取值为 −1 到 1。量比达到 1.5 或降至 0.75 时分别标记放量和缩量。OI 按两个相邻整点与 1h 已收盘价格对齐，缺失值保留为空。
 - 每个摆动点等待后两根 K 线收盘确认。新摆动点与同类区域聚类时，中心跨度上限取初次和本次确认 ATR14 的较小值乘 0.5。区域在极值外扩初次确认 ATR 的 0.15，外扩上限为价格的 1%。区间 ID 由周期、原始支阻类型和第一个摆动点的开盘毫秒组成。聚类扩张后，以最后确认时点起跟踪最终边界的突破和回测，保留量比及触达反应。每周期保留每类离最新成交收盘价最近的 6 个区间。区域来自摆动结构，成交量证据为整根 K 线的观察量。
 - 模型从区间 ID 中选择入场、失效和目标依据。失效区和 1h ATR 用作止损研究参考。程序校验止损在入场区间的不利侧、步长及价格尺度，并在下单前执行配置的价差风险上限。目标按方向排序，较近的有效 4h 区域或触达至少两次的独立区域须优先设目标。全市场 `exchangeInfo` 按实例缓存 1 小时，读取 `PRICE_FILTER.tickSize` 并校验各价位。程序保留模型提交的价位或返回诊断。
@@ -123,7 +123,7 @@ CDN 的业务 POST 使用已开启原生 JWT 且覆盖业务路径的 FC 自定�
 
 ### M1 触发评分
 
-手动和自动分析都由 `analysis.ts` 调用 `MarketDataProvider.snapshot()`。4h、1h、15m 使用同一快照时间构建已收盘的趋势、价格区域和波动特征。自动分析另外读取已收盘 5m K 线，作为 M1 的形态、收盘价和相对成交量输入，保存在 `market.triggerFrame`。例如 22:50 的定时评估使用 22:45–22:50 的 K 线。币安按开盘时间标识这根 K 线。手动分析使用 15m 收盘触发，可选 WebSocket 模式在缓存缺口时用 REST 补齐。
+手动和自动分析都由 `analysis.ts` 调用 `MarketDataProvider.snapshot()`。4h、1h、15m 使用同一快照时间构建已收盘的趋势、价格区域和波动特征。冻结 TCN 使用这三个周期各 200 根已收盘 K 线及前一根收盘价。例如 22:45 的定时评估使用 22:30–22:45 的信号线。币安按开盘时间标识这根 K 线。手动分析使用 15m 收盘触发，可选 WebSocket 模式在缓存缺口时用 REST 补齐。
 
 在百炼模式中设置 `USE_M1_TRIGGER=true` 后，手动分析响应附带 `m1Trigger`，包含 `triggered`、`score`、`reasons`、`keyFeatures` 和 `confidence`。该开关默认关闭。启用后可对照 `m1Trigger` 与 `decision.modelStatus` 查看程序评分和百炼判断。
 
@@ -137,11 +137,11 @@ CDN 的业务 POST 使用已开启原生 JWT 且覆盖业务路径的 FC 自定�
 
 形态、区域、波动率条件均满足且总分至少 80 时触发。触发后，95 分起为 `high`，其余为 `medium`，未触发为 `low`。分数和置信度表示规则吻合程度，尚未用历史收益校准。阈值集中在 `src/m1-trigger.ts`。本地运行 `npm test` 可验证评分、手动响应与自动归档。
 
-自动 5m 反转信号检查过去 15 分钟或 30 分钟的逆向收盘涨跌幅。若任一达到 1 倍当时已收盘的 15m ATR，即使评分达标，也须等最多三根后续 5m K 线确认。常规做多确认需要更高低点，且收盘站上信号 K 线和前一根 K 线的最高价。收盘跌破原支撑下沿会中止常规确认。若原信号低点仍守住，在同一窗口内后续 K 线重新收于支撑下沿之上、收盘高于最后一次跌破 K 线的最高价且低点也更高，则以当前收盘产生一次收复信号。跌破原信号低点会终止整个形态。做空镜像处理。成交量评分沿用原形态 K 线。归档的 `m1.keyFeatures.reversalConfirmation` 记录确认状态、跌破时间和参考价位。M2 按新信号的快照独立定价。
+历史自动 5m 归档中的反转信号检查过去 15 分钟或 30 分钟的逆向收盘涨跌幅。若任一达到 1 倍当时已收盘的 15m ATR，即使评分达标，也须等最多三根后续 5m K 线确认。常规做多确认需要更高低点，且收盘站上信号 K 线和前一根 K 线的最高价。收盘跌破原支撑下沿会中止常规确认。若原信号低点仍守住，在同一窗口内后续 K 线重新收于支撑下沿之上、收盘高于最后一次跌破 K 线的最高价且低点也更高，则以当前收盘产生一次收复信号。跌破原信号低点会终止整个形态。做空镜像处理。成交量评分沿用原形态 K 线。归档的 `m1.keyFeatures.reversalConfirmation` 记录确认状态、跌破时间和参考价位。M2 按新信号的快照独立定价。
 
 ### M1 + M2 规则分析
 
-手动分析默认使用 M1 和 M2，留空或设 `USE_DETERMINISTIC_MODELS=true` 即可。显式设为 `false` 时，手动分析返回百炼研究结果，订单票据仅由规则分析生成。自动分析固定使用 M1/M2，无需配置百炼。
+手动分析默认使用 M1 和 M2，留空或设 `USE_DETERMINISTIC_MODELS=true` 即可。显式设为 `false` 时，手动分析返回百炼研究结果，订单票据仅由规则分析生成。自动分析固定使用随部署包发布的 TCN，无需配置百炼。
 
 | 环节 | M2 默认规则 |
 | --- | --- |
@@ -149,9 +149,9 @@ CDN 的业务 POST 使用已开启原生 JWT 且覆盖业务路径的 FC 自定�
 | 止损 | 做多放在支撑区下沿外，做空放在阻力区上沿外。区域缓冲取 0.15 倍 1h ATR 和一个价格步长中的较大值。最终入场区内每个价位距止损 0.5–2 倍 1h ATR。 |
 | 目标 | 按路径使用最近的 1h / 4h 对向确认区域的近端价位，最多两个。首个目标至少 1.5R，目标距入场不利端最多 6 倍 1h ATR。已越过首个高周期目标的行情等待新结构。实单使用首个目标作为止盈保护价。 |
 
-波段版使用 1h / 4h 结构定价，目标持仓尺度为数小时，具体持有时间取决于触及保护价位的行情。M1 评分和自动 5m 触发规则保持独立。等待方案沿用生成时的结构周期完成复核。
+波段版使用 1h / 4h 结构定价，目标持仓尺度为数小时，具体持有时间取决于触及保护价位的行情。旧版自动等待方案沿用生成时的结构周期完成复核。
 
-响应和自动归档包含 `decisionSource: "deterministic"`、`m1Trigger` 与 `m2Order`。M1 未触发时返回 `none`。M1 触发但 M2 无合法方案时返回无交易计划的 `watch`。有合法区间且最终标记价尚未进入时，返回保留价位的「M2 方案等待入场」。定时分析归档后登记等待方案。订单预览及提交继续校验盘口、交易所过滤器和账户风险上限。规则参数在 `src/m2-order.ts` 中，尚待历史回放校准。
+手动规则响应和历史 M1/M2 归档包含 `decisionSource: "deterministic"`、`m1Trigger` 与 `m2Order`。M1 未触发时返回 `none`。M1 触发但 M2 无合法方案时返回无交易计划的 `watch`。有合法区间且最终标记价尚未进入时，返回保留价位的「M2 方案等待入场」。订单预览及提交继续校验盘口、交易所过滤器和账户风险上限。规则参数在 `src/m2-order.ts` 中，尚待历史回放校准。
 
 
 ## HTTP触发器与CDN
@@ -164,7 +164,7 @@ CDN 的业务 POST 使用已开启原生 JWT 且覆盖业务路径的 FC 自定�
 
 - 每实例最多一个分析任务，额外请求429，不排队、不自动重试；该限制不是跨实例的全局限流。对全局调用量有要求时应另加网关配额或共享限流。
 - 行情请求并发最多2；每周期向模型传入最近最多200根已收盘K线和程序计算的指标摘要。K线以紧凑数组传入，字段为开盘时间、开高低收、成交量和主动买量。
-- 4h/1h/15m 及自动分析的 5m K 线以币安 UTC 周期为准。每周期至少使用 60 根连续的最新已收盘 K 线。
+- K 线以币安 UTC 周期为准。手动分析每周期至少使用 60 根连续收盘线，冻结 TCN 每周期要求 200 根连续收盘线及前收盘价。
 - 持仓量接口不可用时明确标注缺失；被限流时停止，不能把缺失数据当作0。持仓量不代表净多头，也不直接代表资金流入。
 - 原始响应、模型输出、请求体均有大小上限；Node堆限制256 MB，为原生缓冲区和运行时保留空间。10 GB磁盘不用于堆积行情。
 - 模型失败、截断、结构不合法不重试，不以修复后的自由文本输出代替有效机会。
@@ -235,43 +235,35 @@ CI编译并将约数十KB的代码ZIP直接上传FC，不依赖北京OSS；校�
 
 预览需要 `oss:GetObject` 和 `oss:PutObject` 读取及写入短时凭据，历史查单使用 `oss:GetObject`。执行还需桶级 `oss:GetBucketVersioning`、订单前缀下 `oss:PutObject` 和对 `locks/btcusdt.json` 的 `oss:DeleteObject`。同一账户和模式的所有实例使用相同 OSS 桶和前缀。保留激活锁及执行记录，持仓期间不要更换币安 API Key、模式或前缀。遇到 `order_entry_unresolved`、`order_protection_requires_attention` 或 `ORDER_RECOVERY_RELEASE`，按分析编号及客户端订单编号核对成交、持仓和保护单。仅在停用新执行、确认无在途请求与未处置仓位后清理孤立锁。先使用测试网验证 FC、OSS 和币安链路，再启用实盘。
 
-## BTCUSDT 定时 M1/M2 分析
+## BTCUSDT 定时冻结模型分析
 
-1. 定时器 `binance-market-analysis` 使用 Cron `5 */5 * * * *`，在每根 5m K 线收盘后第 5 秒执行。代码部署核验通过后，工作流尝试更新已有定时器的 Cron，保留其启用状态和触发消息。自动更新需要 `fc:GetTrigger` 和 `fc:UpdateTrigger`。部署摘要出现 `analysisSchedule` 警告时，在 FC 控制台检查该定时器和 Cron。[FC 定时触发器](https://www.alibabacloud.com/help/en/functioncompute/time-triggers)
-2. 设置 `SIGNAL_AUTO_ANALYSIS_DAILY_LIMIT` 为正整数以启用定时分析。留空或设为 `0` 时跳过定时分析。限额按 5m 收盘所属的北京时间自然日统计，每次 M1 触发且取得归档额度时占一次。同日原有 15m 记录继续计入额度，M1 未触发的收盘和手动分析不占用额度。
-3. 定时入口以 `neutral` 风格使用 `RestMarketDataProvider` 获取 4h、1h、15m 结构数据及 5m 触发证据。事件超过该 5m 收盘三分钟或快照对不上该收盘时跳过。M1 通过才运行 M2，交易方案经结构、步长和最新标记价格复核。每根 5m 收盘独立去重，发生并发时只允许一个调用归档及继续执行。
-4. 在同一 FC 函数上创建并启用名为 `market-entry-recheck` 的定时触发器，Cron 为 `15 * * * * *`，使用 FC 默认定时事件。每分钟第 15 秒唤起函数。有等待方案时，函数在这一轮内每约 3 秒读取一次标记价，直至下一轮接手。部署核验只更新已有触发器的 Cron 并保留其启用状态和触发消息。出现 `entryRecheckSchedule` 警告时，在 FC 控制台检查触发器。复查复用现有配置，无需新增环境变量。
+1. 定时器 `binance-market-analysis` 按原 Cron `5 */5 * * * *` 唤醒函数，策略只在 15 分钟收盘边界取行情和评估。部署工作流核验现有定时器及其启用状态。[FC 定时触发器](https://www.alibabacloud.com/help/en/functioncompute/time-triggers)
+2. 定时分析由现有 `SIGNAL_AUTO_ANALYSIS_DAILY_LIMIT` 启用。按收盘所属的北京时间自然日计额度，历史自动分析占用的同日额度继续有效。OSS 账本按收盘去重并记录同方向一小时的形态间隔。
+3. 策略识别顺势回调及箱体突破，采用冻结的 36h/3R TCN 和净 R 门槛 `-0.04881670773029327`。入场区为信号收盘价上下各 0.20 倍小时 ATR，止损距离为 1.5 倍小时 ATR，目标为信号价到对齐后止损距离的三倍。入场机会在信号后首分钟有效。生产持仓使用现有标记价保护单和恢复流程，36 小时是训练回放的持仓上限。
+4. `market-entry-recheck` 继续处理切换前归档的等待方案。在途委托由原有查单、保护恢复和对账流程处理。
 
 | OSS 路径 | 用途与权限 |
 | --- | --- |
 | `private/market-signal-auto-analysis/v1/BTCUSDT/slots/<北京时间日期>.ndjson` | 定时分析去重和每日额度，需 `oss:GetObject` 和 `oss:PutObject`。Bucket 策略须允许追加对象。 |
-| `<PRIVATE_RESOURCE_ROOT>/.trading/owner/market-signals/{records,index,review-queue,review-enqueued}/` | M1 触发后写入网站分析历史和 4h、12h、24h 复盘队列，需 `oss:PutObject`。扫描列表核对关联归档及读取详情需要 `records/` 的 `oss:GetObject`。根目录默认 `/private`。 |
+| `<PRIVATE_RESOURCE_ROOT>/.trading/owner/market-signals/{records,index,review-queue,review-enqueued}/` | 候选通过门槛并取得额度后写入网站分析历史和 4h、12h、24h 复盘队列，需 `oss:PutObject`。扫描列表核对关联归档及读取详情需要 `records/` 的 `oss:GetObject`。根目录默认 `/private`。 |
 | `<PRIVATE_RESOURCE_ROOT>/.trading/owner/market-signals/records/entry-waits/v1/` | 原始等待方案、一次性处理凭据和复查错误。使用现有归档桶及 `oss:GetObject`、`oss:PutObject`。一次性处理要求该桶从未启用版本控制，并允许 `oss:GetBucketVersioning`。 |
 | `private/market-signal-scanner/v1/` | 历史扫描及旧分析关联，只读，需 `oss:GetObject`。原 `POST /scans` 和关联归档读取接口继续可用。 |
 
-归档默认使用共用 OSS 桶。网站历史使用独立桶时，可设置 `OSS_CONTENT_BUCKET` 和 `OSS_CONTENT_REGION`。自动扫描面板使用 `POST /scans` 的 `version: 4`，按时间显示 5m、既有 15m M1 评估与旧扫描记录。此前只保存了收盘时间和状态的记录继续显示这些字段。日志事件 `market_auto_analysis_run` 记录定时执行结果，`market_auto_analysis_completed` 关联归档编号，`market_auto_analysis_failed` 记录行情、配额或归档错误。M1/M2 的阈值为原型参数，尚待历史校准。
+归档默认使用共用 OSS 桶。网站历史使用独立桶时，可设置 `OSS_CONTENT_BUCKET` 和 `OSS_CONTENT_REGION`。自动扫描面板使用 `POST /scans` 的 `version: 4`，按时间显示冻结 TCN、既有 5m、15m M1 评估和旧扫描记录。此前只保存了收盘时间和状态的记录继续显示这些字段。日志事件 `market_auto_analysis_run` 记录定时执行结果，`market_auto_analysis_completed` 关联归档编号，`market_auto_analysis_failed` 记录行情、配额或归档错误。新记录的 `swingDecision` 包含形态、方向、预计净 R、门槛和模型目标概率。
 
 ### 自动委托
 
 `SIGNAL_AUTO_ORDER_EXECUTE=true` 与 `SIGNAL_ORDER_EXECUTE=true` 同时开启后，已归档的有效 `candidate` 可进入自动委托复核。复核使用与账户相同的 `BINANCE_BASE_URL`，沿用 `market-order-protection` 恢复心跳、最新盘口、入场区间、过期时间、既有持仓和委托检查、交易所过滤器以及价差风险上限。关闭自动执行开关时，定时任务只做分析及归档。
 
-定时分析生成有效方案、但标记价仍在入场区间外时，从分析完成起保留原区间、原止损和原首个止盈 15 分钟。后续 5m 分析照常运行。同交易环境、同方向和同入场关键区的信号在这段时间内复用原先的等待窗口。复查器用 REST 获取最新标记价和连续的 1m 标记价高低点。分钟 K 线包含信号所在整分钟的行情，因此信号当分钟更早的极值也会保守地用于判定失效。缺少连续行情时跳过当次开仓。
+冻结策略在候选有效期内用最新盘口复核并尝试一次 `LIMIT/IOC`。标记价或盘口超出入场区时结束本次机会。确认成交后，执行层通过现有的标记价止损和止盈处理持仓。可通过 `market_auto_order_outcome` 或 `/scans` 的 `execution` 操作查看回报。历史等待方案的复查、报价改善和保护记录仍可按原分析编号查询。
 
-复查期间，原方案的结构周期破坏价位关系、标记价先触及原止损或止盈，或达到等待截止时间，都会关闭方案。同交易环境内的等待方案共享每轮标记价。区间外通常每分钟查一次完整标记价路径。标记价回到区间时再次校验完整路径、原结构和现有盘口、风控规则，并用真实对手价计算首个止盈是否仍达到 1.5R。通过后以原分析编号提交。一次性处理凭据和订单锁防止并发或重试重复下单。取得凭据后遇到不确定回报时，通过既有订单恢复与查单核对。若遇到慢请求、冷启动或限流，实际采样间隔会拉长。
-
-入口以最新对手价提交 `LIMIT/IOC`，确认成交后提交标记价止损和首个目标止盈。执行、保护和恢复沿用原订单路径。日志 `market_auto_order_outcome` 记录提交和保护结果，可用分析编号查单。
-
-自动 IOC 的标记价仍须处于原入场区。做多卖一稍低于区间下沿，或做空买一稍高于区间上沿时，可在原结构区内接受至多 **0.02 倍 1h ATR** 的报价改善，且委托参考价距止损至少 **0.48 倍 1h ATR**，按价格步长向内取整。报价改善仍须通过 1.5R、盘口与标记价偏差、报价时效、交易所过滤器和风险预算校验。等待方案复查时同时受原容差和新快照结构约束。成交归档的 `execution.submission.priceImprovement` 记录通过例外时使用的标记价和边界。该规则使用代码内阈值，无需新增环境变量。
-
-自动扫描的分析记录会显示 M2 首个未通过的条件和相应数值，也会保留报价复核的判定原因。首目标不足 1.5R 时，分析响应和决策归档中的 `m2Rejection` 记录与止损距离及结构区间都兼容的入场区、区间内最高可达 R 值，以及达到门槛所需的入场价边界。自动候选及等待方案使用 `/scans` 的 `execution` 操作查看等待截止时间、复查拒绝原因及委托回报。标记价 K 线异常在 `market_entry_recheck_failed` 日志和 `records/entry-waits/v1/failures/<analysisId>.json` 中记录请求窗口、行数或异常行位置。该读取操作使用现有扫描鉴权和 OSS 配置。
-
-## M1/M2 交易结果日志
+## 交易结果日志
 
 日志复用现有分析归档的私有 OSS 桶和 `records/` 写入路径，无需新增环境变量。默认根路径为 `private/.trading/owner/market-signals/records/trade-results/v1/`。每个 JSON 对象包含 `schemaVersion: 1`，通过 `analysisId` 关联。
 
 | 相对路径 | 内容 |
 | --- | --- |
-| `decisions/<analysisId>.json` | 手动和定时确定性分析的决策记录，包含请求和扫描编号、时间、代码与规则版本、完整 M1/M2 输出、报价复核结论，以及当时的行情快照。包含 M1 未触发和额度已用完的收盘，定时重复调用只留一条。快照保留结构区、指标和各周期原始收盘 K 线，供后续人工或离线模型回放、修改规则及比较新旧规则。 |
+| `decisions/<analysisId>.json` | 手动和定时确定性分析的决策记录，包含请求和扫描编号、时间、代码与规则版本、既有 M1/M2 或当前 TCN 输出、报价复核结论，以及当时的行情快照。包含未触发和额度已用完的收盘，定时重复调用只留一条。快照保留结构区、指标和各周期原始收盘 K 线，供后续人工或离线模型回放、修改规则及比较新旧规则。 |
 | `outcomes/<analysisId>/<phase>.json` | 分析跳过或失效记录、委托回报、保护恢复观察，以及确认的终局。`entry-wait.json` 记录等待方案未开仓时的关闭原因。`finalStatus` 取 `win`、`loss`、`breakeven`、`expired`、`cancelled`、`not_executed` 或 `null`。待提交的手动草稿可按 `validUntil` 判断是否过期，之后执行的订单由单独的回报关联。 |
 
 保护恢复照常在确认仓位归零后清理保护单并释放订单锁。现有 `terminal.json` / `closure.json` 保留当时订单层的回报和估算值。成交对账另行运行，旧记录不会被覆盖。
@@ -295,7 +287,7 @@ CI编译并将约数十KB的代码ZIP直接上传FC，不依赖北京OSS；校�
 
 研究导出继续使用清单里的 `analysisIds` 关联 `decisions/<analysisId>.json` 和相应 `settlement.json`。优先以已核实的净结果统计真实成交绩效。M1 未触发、M2 无方案或委托未成交的样本继续保留，用原行情回放或 4h、12h、24h 复盘评估，不填入实际盈亏。自动扫描详情和查单页面展示核实状态、真实退出及相关汇总。
 
-站点所有者可在「交易日志 → 自动扫描」导出研究清单。`POST /scans` 的 `version: 5` 为已有决策日志的自动扫描返回 `exportAnalysisId`，包括 M1 未触发和达到每日额度的记录。以 `action: "export"` 提交最多 100 个 `analysisIds`，或提交相差不超过 7 天的毫秒时间戳 `from`、`to`。时间区间按北京时间输入，包含两端的 K 线收盘。云函数检查日志可用性，告知跳过数量。
+站点所有者可在「交易日志 → 自动扫描」导出研究清单。`POST /scans` 的 `version: 5` 为已有决策日志的自动扫描返回 `exportAnalysisId`，包括未触发和达到每日额度的记录。以 `action: "export"` 提交最多 100 个 `analysisIds`，或提交相差不超过 7 天的毫秒时间戳 `from`、`to`。时间区间按北京时间输入，包含两端的 K 线收盘。云函数检查日志可用性，告知跳过数量。
 
 每次导出写入同一 OSS 归档下的 `records/trade-results/v1/exports/<exportId>.json`，返回 `static.yanxiao.me` 上的可复制 URL。清单仅包含分析编号、数量、导出时间和所选区间等元数据。无需新增环境变量。现有归档权限需覆盖 `decisions/` 读取和 `exports/` 写入，CDN 需允许读取导出路径。
 

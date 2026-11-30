@@ -32,7 +32,8 @@ function timestamp(value: unknown): number {
   if (!Number.isSafeInteger(value) || Number(value) <= 0) throw badData();
   return Number(value);
 }
-export function parseCandles(raw: unknown, interval: CandleInterval, serverTime: number, allowOneMissingClose = false): Candle[] {
+export function parseCandles(raw: unknown, interval: CandleInterval, serverTime: number, allowOneMissingClose = false,
+  limit = candleLimit(interval)): Candle[] {
   if (!Array.isArray(raw) || raw.length > 300) throw badData();
   const period = INTERVAL_MS[interval];
   const rows = raw.map((row: unknown) => {
@@ -48,7 +49,7 @@ export function parseCandles(raw: unknown, interval: CandleInterval, serverTime:
   const expectedClose = closedCandleBoundary(serverTime, interval) - 1;
   if (rows.length < 60 || rows.some((c, i) => i > 0 && c.openTime !== rows[i - 1]!.openTime + period) ||
     rows.at(-1)!.closeTime < expectedClose - (allowOneMissingClose ? period : 0)) throw badData();
-  return rows.slice(-candleLimit(interval));
+  return rows.slice(-limit);
 }
 
 function priceLevels(candles: Candle[]): Frame["priceLevels"] {
@@ -92,7 +93,8 @@ export class RestMarketDataProvider implements MarketDataProvider {
   private offset = 0;
   private instruments: { expires: number; ticks: Map<string, number> } | undefined;
   constructor(private config: Pick<Config, "binanceTimeoutMs" | "maxPriceAgeMs" | "symbols">, private request: typeof fetch = fetch,
-    private now: () => number = Date.now, private base = "https://fapi.binance.com", private triggerInterval: TriggerInterval = "15m") {}
+    private now: () => number = Date.now, private base = "https://fapi.binance.com", private triggerInterval: TriggerInterval = "15m",
+    private includeModelPriorCloses = false) {}
   async get(path: string, params: Record<string, string>, signal: AbortSignal): Promise<unknown> {
     const url = new URL(path, this.base);
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
@@ -199,7 +201,9 @@ export class RestMarketDataProvider implements MarketDataProvider {
     return { high: Math.max(...bars.map(bar => bar.high)), low: Math.min(...bars.map(bar => bar.low)) };
   }
   async candles(symbol: string, interval: CandleInterval, at: number, signal: AbortSignal, allowOneMissingClose = false): Promise<Candle[]> {
-    return parseCandles(await this.get("/fapi/v1/klines", { symbol, interval, limit: String(candleLimit(interval) + 1), endTime: String(at) }, signal), interval, at, allowOneMissingClose);
+    const limit = candleLimit(interval) + Number(this.includeModelPriorCloses && interval !== "5m" && interval !== "1m");
+    return parseCandles(await this.get("/fapi/v1/klines", { symbol, interval, limit: String(limit + 1), endTime: String(at) },
+      signal), interval, at, allowOneMissingClose, limit);
   }
   async latestClosedCandles(symbol: string, interval: CandleInterval, at: number, signal: AbortSignal): Promise<Candle[]> {
     const boundary = closedCandleBoundary(at, interval);
@@ -254,7 +258,11 @@ export class RestMarketDataProvider implements MarketDataProvider {
   private async loadSnapshot(symbol: string, at: number, signal: AbortSignal): Promise<Snapshot> {
     const warnings: string[] = [];
     // At most two outbound market calls at a time on the 0.35-vCPU instance.
-    const tasks: (() => Promise<unknown>)[] = ANALYSIS_INTERVALS.map(interval => async () => frame(await this.latestClosedCandles(symbol, interval, at, signal), interval));
+    const readFrame = async (interval: Interval) => {
+      const candles = await this.latestClosedCandles(symbol, interval, at, signal);
+      return { summary: frame(candles, interval), priorClose: candles.at(-CANDLE_LIMIT - 1)?.close };
+    };
+    const tasks: (() => Promise<unknown>)[] = ANALYSIS_INTERVALS.map(interval => () => readFrame(interval));
     tasks.push(() => this.quote(symbol, signal));
     tasks.push(async () => {
       try { return await this.openInterest(symbol, at, signal); }
@@ -275,8 +283,12 @@ export class RestMarketDataProvider implements MarketDataProvider {
     if (this.triggerInterval === "5m") tasks.push(readTrigger);
     const values = await limited(tasks);
     const trigger = values[6] as Awaited<ReturnType<typeof readTrigger>> | undefined;
+    const frames = values.slice(0, 3) as Awaited<ReturnType<typeof readFrame>>[];
+    const modelPriorCloses = this.includeModelPriorCloses ?
+      Object.fromEntries(frames.map(({ summary, priorClose }) => [summary.interval, priorClose])) : undefined;
     return { symbol, asOf: at, receivedAt: this.now(), quote: values[3] as Quote,
-      frames: values.slice(0, 3) as Frame[], tickSize: values[5] as number, openInterest: values[4] as Snapshot["openInterest"],
+      frames: frames.map(({ summary }) => summary), tickSize: values[5] as number, openInterest: values[4] as Snapshot["openInterest"],
+      ...(modelPriorCloses ? { modelPriorCloses } : {}),
       ...trigger, warnings, source: "rest" };
   }
   close() {}
