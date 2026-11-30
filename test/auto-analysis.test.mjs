@@ -869,7 +869,7 @@ test("production timer reproduces a held-out TCN signal and submits through the 
   assert.equal(archived.status, "candidate");
   assert.equal(archived.swingDecision.type, "pullback");
   assert.equal(archived.swingDecision.direction, "long");
-  assert.equal(archived.swingDecision.threshold, -0.04881670773029327);
+  assert.equal(archived.swingDecision.threshold, 0);
   assert.ok(Math.abs(archived.swingDecision.expectedNetR - frozenFixture.expected.expectedNetR) < 1e-6);
   assert.ok(Math.abs(archived.swingDecision.targetProbability - frozenFixture.expected.targetProbability) < 1e-6);
   assert.equal(archived.opportunity.stopLoss, frozenFixture.expected.stop);

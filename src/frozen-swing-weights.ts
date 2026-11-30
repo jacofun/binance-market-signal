@@ -1,7 +1,7 @@
 // Frozen BTCUSDT swing artifact. Only the 36h/3R long and short outputs are exported.
 // Source model.json SHA-256: da6619260663c09c098d69ed3866ad8c2b191194afe795c0bc0b1390b2cc1664
 export const frozenSwingVersion = "tcn-swing-btcusdt-36h-3r-2026-01-01";
-export const frozenSwingThreshold = -0.04881670773029327;
+export const frozenSwingThreshold = 0;
 export const frozenSwingBranches = [
   [{
     weight: [
