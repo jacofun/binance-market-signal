@@ -111,6 +111,7 @@ export interface OrderPlan {
   min: number; max: number; stop: number; target: number;
   mark: number; expiresAt: number;
   decisionSource?: "deterministic";
+  betterQuoteLimit?: number;
 }
 export function makeOrderPermit(result: Awaited<ReturnType<typeof analyze>>, owner: string, now: number): OrderPlan | undefined {
   const { direction, entry, stopLoss, targets } = result.opportunity;

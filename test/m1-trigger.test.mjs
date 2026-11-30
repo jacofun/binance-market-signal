@@ -1,7 +1,63 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { evaluateM1Trigger } from "../build/m1-trigger.js";
-import { snapshot } from "./fixtures.mjs";
+import { NOW, snapshot } from "./fixtures.mjs";
+
+function reversalSnapshot(after = [], short = false) {
+  const market = snapshot();
+  market.frames[0].trend = "flat";
+  for (const zone of market.frames[1].zones) zone.confirmedAt = NOW - 7200000;
+  const price = value => short ? 20000 - value : value;
+  const approach = [10180, 10170, 10160, 10150, 10140, 10130, 10120, 10110, 10100, 10065, 10010]
+    .map(close => [close, close + 10, close - 10]);
+  const closes = [...approach, [10000, 10015, 9975], ...after];
+  const end = NOW + after.length * 300000;
+  const candles = closes.map(([close, high, low], i) => {
+    const openTime = end - (closes.length - i) * 300000;
+    return { openTime, closeTime: openTime + 299999, close: price(close),
+      high: price(short ? low : high), low: price(short ? high : low) };
+  });
+  const volumePrice = candles.map((bar, i) => ({ openTime: bar.openTime, closeChangePct: i ? bar.close / candles[i - 1].close - 1 : null,
+    volumeRatio20: i === approach.length ? 2 : 0.8,
+    observations: i === approach.length ? [short ? "high_volume_upper_rejection" : "high_volume_lower_recovery"] : [] }));
+  market.triggerCandles = candles;
+  market.triggerFrame = { interval: "5m", lastCloseTime: end - 1, close: candles.at(-1).close,
+    volumeRatio20: volumePrice.at(-1).volumeRatio20, volumePrice: volumePrice.slice(-5) };
+  if (short) market.frames[1].zones[0].kind = "resistance";
+  return market;
+}
+
+test("a rapid 5m reversal requires a later structural close and fires once on either side", () => {
+  for (const short of [false, true]) {
+    const pending = evaluateM1Trigger(reversalSnapshot([], short));
+    assert.equal(pending.triggered, false);
+    assert.ok(pending.score >= 90);
+    assert.equal(pending.keyFeatures.reversalConfirmation.state, "pending");
+    const wickOnly = [10015, 10035, 9990];
+    const confirming = [10030, 10035, 9990];
+    assert.equal(evaluateM1Trigger(reversalSnapshot([wickOnly], short)).triggered, false);
+    const confirmed = evaluateM1Trigger(reversalSnapshot([wickOnly, confirming], short));
+    assert.equal(confirmed.triggered, true);
+    assert.equal(confirmed.keyFeatures.direction, short ? "short" : "long");
+    assert.equal(confirmed.keyFeatures.reversalConfirmation.signalRvol20, 2);
+    assert.equal(confirmed.keyFeatures.reversalConfirmation.state, "confirmed");
+    const next = evaluateM1Trigger(reversalSnapshot([wickOnly, confirming, confirming], short));
+    assert.equal(next.triggered, false);
+    assert.equal(next.keyFeatures.reversalConfirmation.state, "already_confirmed");
+  }
+});
+
+test("a break of the reaction low or a close through support invalidates the 5m idea", () => {
+  for (const broken of [[10000, 10015, 9970], [9978, 10015, 9976]]) {
+    const invalidated = evaluateM1Trigger(reversalSnapshot([broken, [10030, 10035, 9990]]));
+    assert.equal(invalidated.triggered, false);
+    assert.equal(invalidated.keyFeatures.reversalConfirmation.state, "invalidated");
+  }
+  const stall = [10015, 10035, 9990];
+  const expired = evaluateM1Trigger(reversalSnapshot([stall, stall, stall, [10030, 10035, 9990]]));
+  assert.equal(expired.triggered, false);
+  assert.equal(expired.keyFeatures.reversalConfirmation, undefined);
+});
 
 test("aligned closed-bar trends, sufficient volume and support produce a repeatable 100 score", () => {
   const market = snapshot();

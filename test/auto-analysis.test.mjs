@@ -133,7 +133,7 @@ async function testServer(t, limit, state = { now: NOW + 5000 }, objects = new M
           { filterType: "MIN_NOTIONAL", notional: "5" }, { filterType: "PERCENT_PRICE", multiplierUp: "1.1", multiplierDown: "0.9" }] }] });
     }
     if (url.pathname.endsWith("/premiumIndex")) return Response.json({ symbol: "BTCUSDT", markPrice: String(state.mark ?? 10000), time: state.now });
-    if (url.pathname.endsWith("/bookTicker")) return Response.json({ symbol: "BTCUSDT", bidPrice: "9999.9", bidQty: "1",
+    if (url.pathname.endsWith("/bookTicker")) return Response.json({ symbol: "BTCUSDT", bidPrice: state.bidPrice ?? "9999.9", bidQty: "1",
       askPrice: state.askPrice ?? "10000.1", askQty: "1", time: state.now });
     if (url.pathname.endsWith("/dual")) return Response.json({ dualSidePosition: true });
     if (url.pathname.endsWith("/positionRisk")) return Response.json([...orders.values()].filter(order => !state.closed && Number(order.executedQty) > 0)
@@ -155,7 +155,7 @@ async function testServer(t, limit, state = { now: NOW + 5000 }, objects = new M
       assert.ok([...objects.keys()].some(path => path.startsWith(archive + "/index/")));
       assert.ok([...objects.keys()].some(path => path.endsWith("/intent.json")));
       const entry = { symbol: "BTCUSDT", orderId: 45, clientOrderId: params.newClientOrderId, status: state.entryStatus ?? "FILLED",
-        positionSide: params.positionSide, side: params.side, executedQty: state.entryQty ?? "0.001", avgPrice: "10000.1", updateTime: state.now };
+        positionSide: params.positionSide, side: params.side, executedQty: state.entryQty ?? "0.001", avgPrice: params.price, updateTime: state.now };
       orders.set(params.newClientOrderId, entry);
       return state.unknownEntry ? Response.json({ code: -1007 }, { status: 503 }) : Response.json(entry);
     }
@@ -247,7 +247,7 @@ test("the timer uses fresh REST 5m volume evidence alongside the 4h/1h/15m struc
   assert.equal(saved.m1Trigger.keyFeatures.triggerInterval, "5m");
   assert.equal(saved.m2Order.keyFeatures.atr1h, saved.market.frames.find(frame => frame.interval === "1h").atr14);
   assert.equal(saved.opportunity.evidence[0].metric, "5m.volumePrice");
-  assert.deepEqual(saved.model, { name: "m1-m2", promptVersion: "deterministic-m1-m2-v4-swing-5m", inputTokens: null, outputTokens: null });
+  assert.deepEqual(saved.model, { name: "m1-m2", promptVersion: "deterministic-m1-m2-v5-swing-5m", inputTokens: null, outputTokens: null });
   const decision = app.decision(result.analysisId);
   assert.equal(decision.schemaVersion, 1);
   assert.equal(decision.recordType, "decision");
@@ -394,6 +394,28 @@ test("a validated M2 candidate reaches protected IOC with the same market endpoi
   assert.equal(app.submissions.length, 3);
 });
 
+function betterBook(state, plan) {
+  const limit = plan.keyFeatures.betterQuoteLimit;
+  assert.ok(limit < plan.entryRange.min, JSON.stringify(plan));
+  state.askPrice = String(limit);
+  state.bidPrice = (limit - 0.1).toFixed(1);
+  return limit;
+}
+
+test("an immediate M2 candidate can submit a better IOC price and archive the exception", async t => {
+  const app = await testServer(t, "2", { now: NOW + 5000, autoOrder: true, execution: true });
+  const baseline = await app.invoke();
+  const plan = app.saved(baseline.analysisId).m2Order;
+  assert.equal(baseline.order.code, "ORDER_RECOVERY_NOT_READY");
+  const limit = betterBook(app.state, plan);
+  app.state.now += period;
+  await app.recover();
+  const result = await app.invoke();
+  assert.equal(result.order.protection, "active");
+  assert.equal(app.submissions[0].price, String(limit));
+  assert.deepEqual(app.outcome(result.analysisId, "submission").execution.submission.priceImprovement, { mark: "10000", limit });
+});
+
 async function waitingSetup(t) {
   const app = await testServer(t, "5", { now: NOW + 5000, autoOrder: true, execution: true });
   const baseline = await app.invoke();
@@ -432,6 +454,28 @@ test("out-of-range M2 waits and a later quote enters through protected IOC only 
   assert.equal((await app.execution(waiting)).data.execution.state, "filled");
   assert.equal((await app.recheck()).data.results[0].result, "resolved");
   assert.equal([...app.objects.keys()].filter(key => key.startsWith(`${tradeLogs}/decisions/`)).length, 2);
+});
+
+test("a waiting plan only uses better quotes if its stored plan and current structure allow them", async t => {
+  const { app, waiting, plan } = await waitingSetup(t);
+  app.state.now += 60000;
+  betterBook(app.state, plan);
+  app.state.mark = 10000;
+  await app.recover();
+  const jobKey = `${archive}/records/entry-waits/v1/jobs/${waiting.candleClosedAt}.json`;
+  const job = JSON.parse(app.objects.get(jobKey));
+  const limit = job.betterQuoteLimit;
+  assert.ok(limit < plan.entryRange.min);
+
+  // Existing jobs created before this change keep their original quote boundary.
+  app.objects.set(jobKey, JSON.stringify({ ...job, betterQuoteLimit: undefined }));
+  assert.equal((await app.recheck()).data.results[0].result, "ORDER_RULE_CHANGED");
+  assert.deepEqual(app.submissions, []);
+
+  app.objects.set(jobKey, JSON.stringify(job));
+  assert.equal((await app.recheck()).data.results[0].result, "accepted");
+  assert.equal(app.submissions[0].price, app.state.askPrice);
+  assert.deepEqual(app.outcome(waiting.analysisId, "submission").execution.submission.priceImprovement, { mark: "10000", limit });
 });
 
 test("one timer invocation samples every three seconds and can capture a later in-range quote", async t => {
