@@ -16,6 +16,10 @@ const candleRetryDelaysMs = [0, 400, 1000, 2000];
 export const closedCandleBoundary = (at: number, interval: CandleInterval) => Math.floor(at / INTERVAL_MS[interval]) * INTERVAL_MS[interval];
 export const candleRow = (c: Candle) => [c.openTime, c.open, c.high, c.low, c.close, c.volume, c.takerBuyVolume];
 const badData = () => new AppError("INVALID_MARKET_DATA", "行情缺失、时间不连续或字段无效，本次不生成交易机会。", 502);
+const markPriceHistoryEndpoint = "/fapi/v1/markPriceKlines";
+const badMarkPriceHistory = (markPriceHistory: NonNullable<AppError["markPriceHistory"]>) =>
+  new AppError("INVALID_MARKET_DATA", "标记价 K 线缺失、时间不连续或字段无效。", 502, undefined, undefined,
+    { marketEndpoint: markPriceHistoryEndpoint, markPriceHistory });
 const candleNotReady = (interval: CandleInterval) => new AppError("MARKET_CANDLE_NOT_READY",
   `最新 ${interval} K 线的收盘数据尚未发布，请稍后重试。`, 503, undefined, undefined, { marketEndpoint: "/fapi/v1/klines" });
 export function numeric(value: unknown, positive = false): number {
@@ -150,7 +154,9 @@ export class RestMarketDataProvider implements MarketDataProvider {
     const last = closedCandleBoundary(through, "1m");
     const minute = INTERVAL_MS["1m"];
     const count = (last - first) / minute + 1;
-    if (count < 1 || count > 20) throw badData();
+    if (count < 1 || count > 20) throw badMarkPriceHistory({
+      reason: "invalid_window", firstOpenTime: first, endTime: through, expectedCount: count,
+    });
     return this.fetchMarkPriceExtremes(symbol, first, through, count, signal);
   }
   async holdingMarkPriceExtremes(symbol: string, entry: number, exit: number, signal: AbortSignal) {
@@ -170,15 +176,25 @@ export class RestMarketDataProvider implements MarketDataProvider {
   }
   private async fetchMarkPriceExtremes(symbol: string, first: number, through: number, count: number, signal: AbortSignal) {
     const minute = INTERVAL_MS["1m"];
-    const raw = await this.get("/fapi/v1/markPriceKlines", { symbol, interval: "1m", startTime: String(first),
+    const raw = await this.get(markPriceHistoryEndpoint, { symbol, interval: "1m", startTime: String(first),
       endTime: String(through), limit: String(count) }, signal);
-    if (!Array.isArray(raw) || raw.length !== count) throw badData();
+    const window = { firstOpenTime: first, endTime: through, expectedCount: count };
+    if (!Array.isArray(raw)) throw badMarkPriceHistory({ reason: "unexpected_response", ...window });
+    if (raw.length !== count) throw badMarkPriceHistory({ reason: "row_count", ...window, actualCount: raw.length });
     const bars = raw.map((row, index) => {
       const openTime = first + index * minute;
-      if (!Array.isArray(row) || timestamp(row[0]) !== openTime || timestamp(row[6]) !== openTime + minute - 1) throw badData();
-      const high = numeric(row[2], true), low = numeric(row[3], true);
-      if (high < low) throw badData();
-      return { high, low };
+      const actualOpenTime = Array.isArray(row) && Number.isSafeInteger(row[0]) ? Number(row[0]) : undefined;
+      const actualCloseTime = Array.isArray(row) && Number.isSafeInteger(row[6]) ? Number(row[6]) : undefined;
+      if (!Array.isArray(row) || openTime <= 0 || actualOpenTime !== openTime || actualCloseTime !== openTime + minute - 1) {
+        throw badMarkPriceHistory({ reason: "row_time", ...window, rowIndex: index, actualOpenTime, actualCloseTime });
+      }
+      try {
+        const high = numeric(row[2], true), low = numeric(row[3], true);
+        if (high >= low) return { high, low };
+      } catch (error) {
+        if (!(error instanceof AppError) || error.code !== "INVALID_MARKET_DATA") throw error;
+      }
+      throw badMarkPriceHistory({ reason: "row_price", ...window, rowIndex: index });
     });
     return { high: Math.max(...bars.map(bar => bar.high)), low: Math.min(...bars.map(bar => bar.low)) };
   }

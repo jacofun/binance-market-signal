@@ -164,11 +164,15 @@ export async function runEntryRecheck(options: { env: Env; now: () => number; re
     return market;
   }
 
-  async function recordFailure(wait: Wait, reason: string) {
-    if (failures.get(wait.analysisId) === reason) return;
+  async function recordFailure(wait: Wait, failure: AppError) {
+    const { code: reason, marketEndpoint, marketHttpStatus, markPriceHistory } = failure;
+    const fingerprint = JSON.stringify([reason, marketEndpoint, marketHttpStatus, markPriceHistory?.reason]);
+    if (failures.get(wait.analysisId) === fingerprint) return;
     try {
-      await store.write(failurePath(wait.analysisId), { schemaVersion: 1, analysisId: wait.analysisId, recordedAt: now(), reason });
-      failures.set(wait.analysisId, reason);
+      const details = { analysisId: wait.analysisId, recordedAt: now(), reason, marketEndpoint, marketHttpStatus, markPriceHistory };
+      await store.write(failurePath(wait.analysisId), { schemaVersion: 1, ...details });
+      failures.set(wait.analysisId, fingerprint);
+      report({ event: "market_entry_recheck_failed", ...details });
     } catch (error) {
       report({ event: "market_entry_recheck_failure_unavailable", analysisId: wait.analysisId, code: publicError(error).code });
     }
@@ -285,11 +289,12 @@ export async function runEntryRecheck(options: { env: Env; now: () => number; re
       if (now() < job.waitUntil && now() < (rateLimitedUntil.get(job.base) ?? 0)) continue;
       try { results.set(job.analysisId, await check(job, quoteFor)); }
       catch (error) {
-        const { code } = publicError(error);
+        const failure = publicError(error);
+        const { code } = failure;
         if (error instanceof AppError && code === "BINANCE_RATE_LIMITED") {
           rateLimitedUntil.set(job.base, now() + (error.retryAfter ?? 60) * 1000);
         }
-        if (code !== "ENTRY_WAIT_ALREADY_RESOLVED") await recordFailure(job, code);
+        if (code !== "ENTRY_WAIT_ALREADY_RESOLVED") await recordFailure(job, failure);
         results.set(job.analysisId, code);
       }
     }

@@ -7,7 +7,8 @@ import { SOURCE_COMMIT } from "./version.js";
 import { assessResearch, researchContext } from "./research.js";
 import { candleRow } from "./market.js";
 import { evaluateM1Trigger, type M1Result } from "./m1-trigger.js";
-import { DETERMINISTIC_5M_VERSION, DETERMINISTIC_VERSION, deterministicProposal, generateM2Order, type M2Order } from "./m2-order.js";
+import { DETERMINISTIC_5M_VERSION, DETERMINISTIC_VERSION, deterministicProposal, generateM2Order,
+  type M2Order, type M2RewardRiskRejection } from "./m2-order.js";
 
 export type Model = typeof analyzeWithModel;
 export type AnalysisStage = "market_snapshot" | "deterministic" | "model" | "proposal_validation" | "quote_verification";
@@ -26,13 +27,17 @@ export async function analyze(config: Config, provider: MarketDataProvider, symb
   if (signal.aborted) throw new AppError("REQUEST_TIMEOUT", "请求已取消或超时。", 504);
   let m1Trigger: M1Result | undefined;
   let m2Order: M2Order | null = null;
+  let m2RejectionDetails: M2RewardRiskRejection | undefined;
   let result: ModelResult;
   const modelStart = now();
   if (config.useDeterministicModels) {
     onStage("deterministic");
     m1Trigger = evaluateM1Trigger(snapshot, style);
     let m2Rejection: string | undefined;
-    if (m1Trigger.triggered) m2Order = generateM2Order(snapshot, m1Trigger, style, reason => { m2Rejection = reason; });
+    if (m1Trigger.triggered) m2Order = generateM2Order(snapshot, m1Trigger, style, (reason, details) => {
+      m2Rejection = reason;
+      m2RejectionDetails = details;
+    });
     result = { proposal: deterministicProposal(snapshot, m1Trigger, m2Order, m2Rejection), usage: { inputTokens: null, outputTokens: null } };
   } else {
     if (config.useM1Trigger) m1Trigger = evaluateM1Trigger(snapshot, style);
@@ -80,6 +85,7 @@ export async function analyze(config: Config, provider: MarketDataProvider, symb
     schemaVersion: 4, analysisId: randomUUID(), symbol, style, status,
     ...(m1Trigger ? { m1Trigger } : {}),
     ...(config.useDeterministicModels ? { decisionSource: "deterministic" as const, m2Order } : {}),
+    ...(m2RejectionDetails ? { m2Rejection: m2RejectionDetails } : {}),
     decision: { ...modelDecision, reasons: [...decisionReasons, ...expiryReasons] },
     opportunity: { ...p, title, status, rewardRisk: p.targets.map(t => ({ target: t.price, ratio: risk ? Math.abs(t.price - entryReference!) / risk : null })),
       triggerVerified: false, priceReference: "markPrice", expiredReasons: expiryReasons.map(reason => reason.message) },

@@ -87,6 +87,7 @@ async function testServer(t, limit, state = { now: NOW + 5000 }, objects = new M
         rows.push([at, String(mark), String(state.markHigh ?? mark), String(state.markLow ?? mark), String(mark), "0", at + minute - 1]);
       }
       if (state.markHistoryGap) rows.shift();
+      if (state.markHistoryBadTime && rows[0]) rows[0][6]++;
       return Response.json(rows);
     }
     assert.ok(url.pathname.endsWith("/klines"), url.pathname);
@@ -247,7 +248,7 @@ test("the timer uses fresh REST 5m volume evidence alongside the 4h/1h/15m struc
   assert.equal(saved.m1Trigger.keyFeatures.triggerInterval, "5m");
   assert.equal(saved.m2Order.keyFeatures.atr1h, saved.market.frames.find(frame => frame.interval === "1h").atr14);
   assert.equal(saved.opportunity.evidence[0].metric, "5m.volumePrice");
-  assert.deepEqual(saved.model, { name: "m1-m2", promptVersion: "deterministic-m1-m2-v5-swing-5m", inputTokens: null, outputTokens: null });
+  assert.deepEqual(saved.model, { name: "m1-m2", promptVersion: "deterministic-m1-m2-v6-swing-5m", inputTokens: null, outputTokens: null });
   const decision = app.decision(result.analysisId);
   assert.equal(decision.schemaVersion, 1);
   assert.equal(decision.recordType, "decision");
@@ -576,18 +577,29 @@ test("touching the original stop or target before reentry closes the plan", asyn
   }
 });
 
-test("missing mark history prevents entry and an expired plan cannot execute", async t => {
+test("missing or malformed mark history records explicit diagnostics without allowing entry", async t => {
   const { app, waiting } = await waitingSetup(t);
   app.state.now += 60000;
   app.state.mark = 10000;
   app.state.markHistoryGap = true;
   const check = await app.recheck();
   assert.equal(check.http, 200);
-  assert.notEqual(check.data.results[0].result, "waiting");
+  assert.equal(check.data.results[0].result, "INVALID_MARKET_DATA");
   assert.deepEqual((await app.execution(waiting)).data.execution, { state: "waiting",
     reasonCode: check.data.results[0].result, waitUntil: waiting.entryWait.waitUntil });
-  app.state.now = waiting.entryWait.waitUntil;
+  const failure = () => JSON.parse(app.objects.get(`${archive}/records/entry-waits/v1/failures/${waiting.analysisId}.json`));
+  assert.equal(failure().marketEndpoint, "/fapi/v1/markPriceKlines");
+  assert.equal(failure().markPriceHistory.reason, "row_count");
+  assert.equal(failure().markPriceHistory.actualCount, failure().markPriceHistory.expectedCount - 1);
+  assert.ok(app.logs.some(x => x.event === "market_entry_recheck_failed" && x.analysisId === waiting.analysisId));
+  app.state.now += 60000;
   app.state.markHistoryGap = false;
+  app.state.markHistoryBadTime = true;
+  assert.equal((await app.recheck()).data.results[0].result, "INVALID_MARKET_DATA");
+  assert.equal(failure().markPriceHistory.reason, "row_time");
+  assert.equal(failure().markPriceHistory.rowIndex, 0);
+  app.state.now = waiting.entryWait.waitUntil;
+  app.state.markHistoryBadTime = false;
   assert.equal((await app.recheck()).data.results[0].result, "wait_expired");
   assert.equal((await app.execution(waiting)).data.execution.reasonCode, "wait_expired");
   assert.equal(app.outcome(waiting.analysisId, "entry-wait").finalStatus, "expired");
