@@ -22,6 +22,7 @@ function units(value: string) {
   const [whole, fraction = ""] = value.split(".");
   return BigInt(whole + fraction.padEnd(12, "0"));
 }
+export { units as decimalUnits };
 function onGrid(value: string, limits: Grid) {
   if (!DECIMAL.test(value)) return false;
   const v = units(value), min = units(limits.min), max = units(limits.max), step = units(limits.step);

@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { object, type OrderConfig } from "./order-auth.js";
 import { AppError } from "./errors.js";
 import { boundedJson } from "./http.js";
-import { DECIMAL, type Grid, type OrderKind, type OrderOption, type Quote, type TradingRules } from "./order-rules.js";
+import { DECIMAL, decimalUnits, type Grid, type OrderKind, type OrderOption, type Quote, type TradingRules } from "./order-rules.js";
 
 const SYMBOL = "BTCUSDT";
 export type PositionSide = "LONG" | "SHORT";
@@ -20,10 +20,13 @@ export interface OrderExchange {
   rules(): Promise<TradingRules>;
   quote(): Promise<Quote>;
   assertFlat(): Promise<void>;
-  position(side: PositionSide, maxQuantity: string): Promise<number>;
+  position(side: PositionSide, maxQuantity: string): Promise<string>;
   enter(side: PositionSide, quantity: string, clientId: string, issuedAt: number, option: OrderOption): Promise<ExchangeOrder>;
   findEntry(kind: OrderKind, clientId: string): Promise<ExchangeOrder | null>;
   cancelEntry(kind: "limit" | "conditional", clientId: string, entry: ExchangeOrder): Promise<void>;
+  firstEntryFill(side: PositionSide, orderId: string, from: number): Promise<number | null>;
+  closeMarket(side: PositionSide, quantity: string, clientId: string, issuedAt: number): Promise<ExchangeOrder>;
+  findMarketClose(side: PositionSide, quantity: string, clientId: string): Promise<ExchangeOrder | null>;
   protect(side: PositionSide, leg: ProtectionLeg, trigger: string, clientId: string, issuedAt: number): Promise<string>;
   findProtection(side: PositionSide, leg: ProtectionLeg, trigger: string, clientId: string): Promise<string | null>;
   cancelProtection(clientId: string): Promise<void>;
@@ -135,6 +138,13 @@ export function makeOrderExchange(config: OrderConfig, now: () => number, fetchI
     const upstream = error instanceof AppError ? error.upstream : undefined;
     return upstream?.upstreamStatus === 400 && "upstreamCode" in upstream && codes.includes(Number(upstream.upstreamCode));
   }
+  function readMarketClose(data: unknown, side: PositionSide, quantity: string, clientId: string) {
+    if (!object(data) || data.type !== "MARKET" || data.positionSide !== side || data.side !== closingSide(side) ||
+      !decimal(data.origQty) || decimalUnits(data.origQty) !== decimalUnits(quantity) ||
+      !decimal(data.executedQty, true) || decimalUnits(data.executedQty) > decimalUnits(quantity)) throw invalid();
+    if (data.status === "FILLED" && decimalUnits(data.executedQty) !== decimalUnits(quantity)) throw invalid();
+    return parseOrder(data, clientId, false);
+  }
   function readProtection(data: unknown, side: PositionSide, leg: ProtectionLeg, trigger: string, clientId: string) {
     const parsed = parseOrder(data, clientId, true);
     if (!object(data) || data.positionSide !== side || data.side !== closingSide(side) || data.orderType !== protectionType(leg) ||
@@ -155,6 +165,35 @@ export function makeOrderExchange(config: OrderConfig, now: () => number, fetchI
   }
   return {
     rules, quote, assertFlat,
+    async firstEntryFill(side, orderId, from) {
+      const week = 7 * 24 * 3600000;
+      const limit = 1000;
+      // Account Trade List defaults to the last seven days. Anchor the lookup
+      // to the opening for a position carried over from an older deployment.
+      const recent = now() - from < week;
+      const rows = await call("/fapi/v1/userTrades", { ...bySymbol, limit: String(limit),
+        ...(recent ? { orderId } : { startTime: String(from), endTime: String(from + week - 1) }) }, true);
+      if (!Array.isArray(rows) || rows.length >= limit) throw invalid();
+      let first = Infinity;
+      for (const row of rows) {
+        if (!object(row) || row.symbol !== SYMBOL || !id(row.orderId)) throw invalid();
+        if (id(row.orderId) !== orderId) continue;
+        const at = orderUpdate(row.time).updatedAt;
+        if (row.positionSide !== side || row.side !== openingSide(side) || !at || at < from) throw invalid();
+        first = Math.min(first, at);
+      }
+      return first === Infinity ? null : first;
+    },
+    async closeMarket(side, quantity, clientId, issuedAt) {
+      const data = await call("/fapi/v1/order", { ...bySymbol, type: "MARKET", side: closingSide(side), positionSide: side,
+        quantity, newClientOrderId: clientId, newOrderRespType: "RESULT" }, true, "POST", issuedAt);
+      return readMarketClose(data, side, quantity, clientId);
+    },
+    async findMarketClose(side, quantity, clientId) {
+      try {
+        return readMarketClose(await call("/fapi/v1/order", { ...bySymbol, origClientOrderId: clientId }, true), side, quantity, clientId);
+      } catch (error) { if (hasCode(error, -2013)) return null; throw error; }
+    },
     async tradeFills(startTime, endTime) {
       const limit = 500;
       const rows = await call("/fapi/v1/userTrades",
@@ -186,11 +225,13 @@ export function makeOrderExchange(config: OrderConfig, now: () => number, fetchI
     async position(side, maxQuantity) {
       const current = await positions();
       const row = current.find(item => item.positionSide === side);
-      const qty = Number(row?.positionAmt ?? 0) * (side === "LONG" ? 1 : -1);
-      if (qty < 0 || qty > Number(maxQuantity) || current.some(item => item.positionSide !== side && Number(item.positionAmt) !== 0)) {
+      const qty = row?.positionAmt ?? "0";
+      const unsignedQty = qty.replace(/^-/, "");
+      if ((Number(qty) !== 0 && qty.startsWith("-") !== (side === "SHORT")) || decimalUnits(unsignedQty) > decimalUnits(maxQuantity) ||
+        current.some(item => item.positionSide !== side && Number(item.positionAmt) !== 0)) {
         throw new AppError("ORDER_POSITION_MISMATCH", "当前 BTCUSDT 持仓与本次开仓不符。请核对账户。", 409);
       }
-      return qty;
+      return unsignedQty.includes(".") ? unsignedQty.replace(/0+$/, "").replace(/\.$/, "") : unsignedQty;
     },
     async enter(side, quantity, clientId, issuedAt, option) {
       try {

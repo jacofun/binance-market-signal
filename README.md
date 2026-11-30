@@ -224,12 +224,15 @@ CI编译并将约数十KB的代码ZIP直接上传FC，不依赖北京OSS；校�
 | `BINANCE_BASE_URL` | 对应币安 USDT-M HTTPS 根地址。实盘只接受 `https://fapi.binance.com`，测试只接受 `https://demo-fapi.binance.com` 或 `https://testnet.binancefuture.com`。 |
 | `BINANCE_API_KEY`、`BINANCE_API_SECRET` | 对应环境的 Binance HMAC 密钥。预览和查单使用合约读取权限。执行需开通合约交易权限并限制来源 IP。 |
 | `SIGNAL_ORDER_MAX_RISK_USDT` | 入场参考价至止损价的单笔价差风险预算，默认 `1`，单位 USDT。自动和手动委托均使用此预算。 |
+| `SIGNAL_ORDER_MAX_HOLD_HOURS` | 由本服务管理的 BTCUSDT 仓位的最长持仓时间，单位小时，默认 `36`。支持正小数。 |
 
 开仓数量按风险预算除以入场价至止损的距离计算，向下取满足最小下单量整倍数、交易所步长和最大数量的最大值。最低名义额或最小数量不满足时跳过开仓。手动草稿按各委托档计算数量并显示，确认时复核同一数量。旧的 `SIGNAL_ORDER_QUANTITY` 已停用。手续费、资金费和实际滑点仍需单独核算。
 
 北京私有鉴权函数配置 `BINANCE_ORDER_TICKETS_ENABLED=true` 才会签发订单预览和提交票据。CDN 透传 `X-JWT-Token` 与请求体，保留订单路径或统一改写成 `/orders`，关闭缓存与自动重试。
 
 启用执行前，在信号函数上配置 FC 定时触发器 `market-order-protection`，调度 `0 * * * * *`，触发消息可以留空。事件走 FC 的 `POST /invoke`。等待日志 `order_protection_recovery` 出现后再打开执行开关。恢复心跳超过 90 秒时拒绝新开仓。关闭执行开关后定时任务仍继续处理现有仓位，保留触发器和币安凭证直到仓位结束。[FC 定时触发器](https://www.alibabacloud.com/help/en/functioncompute/time-triggers)
+
+持仓时限从币安记录的首次入场成交开始，适用于自动、手动和部署时已有的受管仓位。到期后，恢复任务会对仍持有的数量提交市价平仓，日志记录为 `order_max_hold_close_requested`。任务会先查证回报不明的平仓委托，再决定是否重试。币安确认仓位归零后，任务按现有流程清理剩余保护单。
 
 研究订单引用和草稿由共用私有 OSS 按随机引用保存，客户端使用原有订单预览和提交票据。订单前缀下的 `<mode>/temporary/` 存放短时凭据，程序按有效期拒绝过期请求，可以在 OSS 对该精确前缀设一天的生命周期删除。已提交的市价订单和在途保护记录保持原路径。可从 FC 环境变量删除 `SIGNAL_ORDER_SIGNING_SECRET` 和 `SIGNAL_ORDER_RECOVERY_SECRET`。
 
