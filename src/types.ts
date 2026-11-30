@@ -26,6 +26,7 @@ export interface Snapshot {
   frames: Frame[]; openInterest: { time: number; contracts: number; notional: number }[];
   triggerFrame?: Pick<Frame, "lastCloseTime" | "close" | "volumeRatio20" | "volumePrice"> & { interval: "5m" };
   triggerCandles?: Candle[];
+  modelPriorCloses?: Partial<Record<Interval, number>>;
   tickSize: number; warnings: string[]; source: "rest" | "websocket";
 }
 export interface MarketDataProvider {

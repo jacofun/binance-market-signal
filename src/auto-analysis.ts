@@ -1,6 +1,7 @@
 import { analyze, type AnalysisStage } from "./analysis.js";
 import { loadConfig, type Env } from "./config.js";
 import { AppError, exceptionChain, publicError } from "./errors.js";
+import { frozenSwingEntryWindowMs, type FrozenSwingDecision } from "./frozen-swing.js";
 import { readEntryWait, retainEntryWait } from "./entry-wait.js";
 import { limited } from "./http.js";
 import { closedCandleBoundary, INTERVAL_MS, RestMarketDataProvider } from "./market.js";
@@ -14,7 +15,8 @@ import { makeTradeResultLog, readAutomaticExecution, tradeDecisionPath } from ".
 import type { Snapshot, Trend, TriggerInterval } from "./types.js";
 
 export const AUTO_ANALYSIS_TRIGGER = "binance-market-analysis";
-export const AUTO_ANALYSIS_INTERVAL = "5m";
+export const AUTO_ANALYSIS_INTERVAL = "15m";
+export type AutomaticStrategy = "frozen-swing" | "legacy";
 export const analysisIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const symbol = "BTCUSDT";
 const limitField = "SIGNAL_AUTO_ANALYSIS_DAILY_LIMIT";
@@ -29,21 +31,25 @@ const preflightFailures = new Set(["ORDER_EXECUTION_DISABLED", "AUTO_ORDER_NOT_C
 const beijingDay = (time: number) => new Date(time + beijingOffsetMs).toISOString().slice(0, 10);
 type Store = ReturnType<typeof makeOrderStore>;
 type Stage = AnalysisStage | "configuration" | "quota" | "archive";
-type SlotStatus = "reserved" | "duplicate" | "daily_limit" | "no_trigger";
+type RecordedSlotStatus = "reserved" | "daily_limit" | "no_trigger";
+type SlotStatus = RecordedSlotStatus | "duplicate" | "swing_cooldown";
+type SwingDirection = NonNullable<FrozenSwingDecision["direction"]>;
 type Observation = {
   requestId: string; triggeredAt: number; close: number; rvol20: number | null; trend4h: Trend;
-  m1: { score: number; reasons: string[] }; analysisId: string;
+  m1?: { score: number; reasons: string[] }; swing?: FrozenSwingDecision; analysisId: string;
 };
 
 function parseSlot(value: unknown): {
-  closedAt: number; status: Exclude<SlotStatus, "duplicate">; observation?: Observation; interval: TriggerInterval;
+  closedAt: number; status: RecordedSlotStatus; observation?: Observation; interval: TriggerInterval; swingDirection?: SwingDirection;
 } | null {
-  const item = value as { closedAt?: unknown; status?: unknown; candleInterval?: unknown; observation?: Observation } | null;
+  const item = value as { closedAt?: unknown; status?: unknown; candleInterval?: unknown;
+    observation?: Observation; swingDirection?: unknown } | null;
   const interval = item?.candleInterval === undefined ? "15m" : item.candleInterval;
   if (!item || typeof item.closedAt !== "number" || !Number.isSafeInteger(item.closedAt) || item.closedAt <= 0 ||
     (interval !== "15m" && interval !== "5m") || item.closedAt % INTERVAL_MS[interval] !== 0 ||
-    (item.status !== "reserved" && item.status !== "no_trigger" && item.status !== "daily_limit")) return null;
-  return { closedAt: item.closedAt, status: item.status, observation: item.observation, interval };
+    (item.status !== "reserved" && item.status !== "no_trigger" && item.status !== "daily_limit") ||
+    (item.swingDirection !== undefined && (interval !== "15m" || (item.swingDirection !== "long" && item.swingDirection !== "short")))) return null;
+  return { closedAt: item.closedAt, status: item.status, observation: item.observation, interval, swingDirection: item.swingDirection };
 }
 
 const autoSlotsPath = (closedAt: number) => `${symbol}/slots/${beijingDay(closedAt)}.ndjson`;
@@ -70,25 +76,37 @@ export function autoAnalysisLimit(env: Env): number | undefined {
 }
 
 export async function reserveAutoAnalysisSlot(store: Pick<Store, "appendJsonLineAt" | "readJsonLines">,
-  closedAt: number, limit: number, triggered: boolean, observation?: Observation): Promise<SlotStatus> {
+  closedAt: number, limit: number, triggered: boolean, observation?: Observation,
+  interval: TriggerInterval = "5m", swingDirection?: SwingDirection): Promise<SlotStatus> {
   const path = autoSlotsPath(closedAt);
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const rows = await store.readJsonLines(path, 256 * 1024);
-    const seen = new Set<number>();
-    let used = 0;
+  const previousPath = autoSlotsPath(closedAt - hourMs);
+  const previous = swingDirection && previousPath !== path ? await store.readJsonLines(previousPath, 256 * 1024) : [];
+  function slots(rows: unknown[], day: string) {
+    const seen = new Map<number, NonNullable<ReturnType<typeof parseSlot>>>();
     for (const row of rows) {
       const item = parseSlot(row);
-      if (!item || beijingDay(item.closedAt) !== beijingDay(closedAt) || seen.has(item.closedAt)) {
+      if (!item || beijingDay(item.closedAt) !== day || seen.has(item.closedAt)) {
         throw new AppError("AUTO_ANALYSIS_QUOTA_UNCONFIRMED", "自动分析额度记录无法验证。", 503);
       }
-      seen.add(item.closedAt);
-      if (item.status === "reserved") used++;
+      seen.set(item.closedAt, item);
     }
+    return seen;
+  }
+  const prior = slots(previous, beijingDay(closedAt - hourMs));
+  const withinCooldown = (item: NonNullable<ReturnType<typeof parseSlot>>) =>
+    item.swingDirection === swingDirection && Math.abs(closedAt - item.closedAt) < hourMs;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const rows = await store.readJsonLines(path, 256 * 1024);
+    const seen = slots(rows, beijingDay(closedAt));
     if (seen.has(closedAt)) return "duplicate";
-    const status = !triggered ? "no_trigger" : used >= limit ? "daily_limit" : "reserved";
+    // Record a recognized swing before applying the score or daily execution quota, as in training.
+    const cooldown = !!swingDirection && ([...prior.values(), ...seen.values()].some(withinCooldown));
+    const used = [...seen.values()].filter(item => item.status === "reserved").length;
+    const status: RecordedSlotStatus = cooldown || !triggered ? "no_trigger" : used >= limit ? "daily_limit" : "reserved";
     const position = rows.reduce<number>((bytes, row) => bytes + Buffer.byteLength(`${JSON.stringify(row)}\n`), 0);
-    if (await store.appendJsonLineAt(path, { closedAt, status, candleInterval: AUTO_ANALYSIS_INTERVAL,
-      ...(observation ? { observation } : {}) }, position) === null) return status;
+    if (await store.appendJsonLineAt(path, { closedAt, status, candleInterval: interval,
+      ...(swingDirection && !cooldown ? { swingDirection } : {}),
+      ...(observation ? { observation } : {}) }, position) === null) return cooldown ? "swing_cooldown" : status;
   }
   throw new AppError("AUTO_ANALYSIS_QUOTA_UNCONFIRMED", "无法确认自动分析额度。", 503);
 }
@@ -121,7 +139,7 @@ export async function readLinkedExecution(env: Env, now: () => number, request: 
     throw new AppError("SIGNAL_NOT_FOUND", "未找到与这次扫描匹配的候选方案。", 404);
   }
   const closedAt = archive.automaticAnalysis?.candleClosedAt;
-  if (archive.status === "watch" && typeof closedAt === "number") {
+  if (archive.status === "watch" && !archive.swingDecision && typeof closedAt === "number") {
     const wait = await readEntryWait(store, closedAt, analysisId, now());
     if (wait.state !== "unavailable") return wait;
     const outcome = await readAutomaticExecution(store, analysisId);
@@ -164,7 +182,8 @@ export async function readAutomaticScanRows(env: Env, now: () => number, request
       scannedAt: run?.triggeredAt ?? null, candleClosedAt: closedAt,
       ...(includeFiveMinute ? { candleInterval: interval } : {}),
       status: item.status === "reserved" ? "triggered" : item.status,
-      ...(run ? { m1: run.m1, close: run.close, rvol20: run.rvol20, trend4h: run.trend4h,
+      ...(run ? { ...(run.m1 ? { m1: run.m1 } : {}), ...(run.swing ? { swingDecision: run.swing } : {}),
+        close: run.close, rvol20: run.rvol20, trend4h: run.trend4h,
         ...(item.status === "reserved" && analysisId ? { analysisId } : {}),
         ...(includeExport && analysisId ? { exportAnalysisId: analysisId } : {}) } : {}) }];
   });
@@ -190,7 +209,7 @@ export async function attachAutomaticScanArchive(env: Env, now: () => number, re
 }
 
 async function archiveResult(store: Store, result: Awaited<ReturnType<typeof analyze>> & {
-  requestId: string; automaticAnalysis: { triggeredAt: number; candleClosedAt: number; candleInterval: typeof AUTO_ANALYSIS_INTERVAL };
+  requestId: string; automaticAnalysis: { triggeredAt: number; candleClosedAt: number; candleInterval: TriggerInterval };
 }) {
   const { analysisId, symbol, status, style, opportunity, timing: { completedAt } } = result;
   await store.create(`records/${analysisId}.json`, result);
@@ -211,12 +230,14 @@ async function archiveResult(store: Store, result: Awaited<ReturnType<typeof ana
 
 export async function runAutoAnalysis(requestId: string, triggeredAt: number, options: {
   env: Env; now: () => number; request: typeof fetch; deadline: number; acquire: () => (() => void) | undefined;
-  logger: Pick<Console, "info" | "error">; orderRequest: typeof fetch; orderDeadline: number;
+  logger: Pick<Console, "info" | "error">; orderRequest: typeof fetch; orderDeadline: number; strategy?: AutomaticStrategy;
 }) {
   const { env, now, request, deadline, acquire, logger } = options;
   const start = now();
-  const candleClosedAt = closedCandleBoundary(triggeredAt, AUTO_ANALYSIS_INTERVAL);
-  const ids = { requestId, symbol, triggeredAt, candleClosedAt, candleInterval: AUTO_ANALYSIS_INTERVAL };
+  const frozen = options.strategy !== "legacy";
+  const interval = frozen ? AUTO_ANALYSIS_INTERVAL : "5m";
+  const candleClosedAt = closedCandleBoundary(triggeredAt, interval);
+  const ids = { requestId, symbol, triggeredAt, candleClosedAt, candleInterval: interval };
   let stage: Stage = "configuration";
   let analysisId: string | undefined;
   let quotaClaimed = false;
@@ -251,8 +272,9 @@ export async function runAutoAnalysis(requestId: string, triggeredAt: number, op
   try {
     const limit = autoAnalysisLimit(env);
     if (!limit) return { status: "disabled", candleClosedAt };
+    if (frozen && closedCandleBoundary(triggeredAt, "5m") !== candleClosedAt) return { status: "off_boundary", candleClosedAt };
     const timeLeft = deadline - now();
-    const stale = () => now() - candleClosedAt >= closeFreshnessMs;
+    const stale = () => now() - candleClosedAt >= (frozen ? frozenSwingEntryWindowMs : closeFreshnessMs);
     if (timeLeft <= 0 || stale()) return { status: "stale", candleClosedAt };
     const release = acquire();
     if (!release) return { status: "busy", candleClosedAt };
@@ -263,46 +285,52 @@ export async function runAutoAnalysis(requestId: string, triggeredAt: number, op
       const store = makeAutoStore(env, now, request);
       const history = historyStore(env, now, request);
       const orderBase = autoOrderBase(env);
-      const market = new RestMarketDataProvider(config, request, now, orderBase, AUTO_ANALYSIS_INTERVAL);
+      const market = new RestMarketDataProvider(config, request, now, orderBase, interval, frozen);
       const signal = AbortSignal.timeout(Math.min(config.requestTimeoutMs, timeLeft));
       let snapshot: Snapshot | undefined;
       const result = await analyze(config, market, symbol, "neutral", signal, undefined, now, value => { stage = value; }, input => {
-        if (stale() || input.triggerFrame?.lastCloseTime !== candleClosedAt - 1) {
-          throw new AppError("AUTO_ANALYSIS_STALE_TIMER", "当前快照不对应本次定时事件的 5m 收盘。", 409);
+        const lastClose = frozen ? input.frames.find(frame => frame.interval === "15m")?.lastCloseTime :
+          input.triggerFrame?.lastCloseTime;
+        if (stale() || lastClose !== candleClosedAt - 1) {
+          throw new AppError("AUTO_ANALYSIS_STALE_TIMER", "当前快照不对应本次定时事件的收盘。", 409);
         }
         snapshot = input;
-      });
+      }, frozen);
       if (stale()) return { status: "stale", candleClosedAt };
       stage = "quota";
-      const short = result.market.triggerFrame;
+      const short = frozen ? result.market.frames.find(frame => frame.interval === "15m") : result.market.triggerFrame;
       const trend4h = result.market.frames.find(frame => frame.interval === "4h")?.trend;
       const m1 = result.m1Trigger;
-      const observation = short && trend4h && m1 ? { requestId, triggeredAt, close: short.close,
-        rvol20: short.volumeRatio20, trend4h, m1: { score: m1.score, reasons: m1.reasons },
-        analysisId: result.analysisId } : undefined;
-      const checked = await reserveAutoAnalysisSlot(store, candleClosedAt, limit, m1?.triggered === true, observation);
+      const swing = result.swingDecision;
+      const observation = short && trend4h && (m1 || swing) ? { requestId, triggeredAt, close: short.close,
+        rvol20: short.volumeRatio20, trend4h, ...(m1 ? { m1: { score: m1.score, reasons: m1.reasons } } : {}),
+        ...(swing ? { swing } : {}), analysisId: result.analysisId } : undefined;
+      const checked = await reserveAutoAnalysisSlot(store, candleClosedAt, limit, swing?.triggered ?? m1?.triggered ?? false,
+        observation, interval, swing?.direction ?? undefined);
       if (checked !== "duplicate" && snapshot) {
         decisionWrite = tradeResults.logDecision(result, snapshot, { source: "automatic", scanId: requestId,
-          candleClosedAt, candleInterval: AUTO_ANALYSIS_INTERVAL, slot: checked,
+          candleClosedAt, candleInterval: interval, slot: checked === "swing_cooldown" ? "no_trigger" : checked,
           marketMode: orderBase && env.SIGNAL_ORDER_MODE === "demo" ? "demo" : "live" });
       }
       if (checked !== "reserved") {
         if (checked !== "duplicate") await tradeResults.logOutcome(result.analysisId, "analysis", {
-          finalStatus: checked === "no_trigger" && result.status === "expired" ? "expired" : "not_executed", reason: checked,
+          finalStatus: checked === "no_trigger" && result.status === "expired" ? "expired" : "not_executed",
+          reason: checked === "no_trigger" ? swing?.reason ?? checked : checked,
         });
-        return { status: checked, candleClosedAt, m1Trigger: result.m1Trigger };
+        return { status: checked, candleClosedAt, m1Trigger: result.m1Trigger, ...(swing ? { swingDecision: swing } : {}) };
       }
       quotaClaimed = true;
       analysisId = result.analysisId;
       stage = "archive";
       const notes = orderBase ? ["候选通过即时委托复核后可自动提交，实际结果以订单记录为准。", ...result.notes.slice(1)] : result.notes;
       await archiveResult(history, { ...result, notes, requestId, automaticAnalysis: {
-        triggeredAt, candleClosedAt, candleInterval: AUTO_ANALYSIS_INTERVAL,
+        triggeredAt, candleClosedAt, candleInterval: interval,
       } });
       logger.info(JSON.stringify({ event: "market_auto_analysis_completed", ...ids, analysisId, status: result.status,
         decisionSource: result.decisionSource, m1Score: result.m1Trigger?.score,
+        ...(swing ? { modelVersion: result.model.promptVersion, swingDecision: swing } : {}),
         decisionReasons: result.decision.reasons.map(reason => reason.code), elapsedMs: now() - start }));
-      const wait = await retainEntryWait(history, env, now, result, candleClosedAt, orderBase);
+      const wait = frozen ? undefined : await retainEntryWait(history, env, now, result, candleClosedAt, orderBase);
       if (wait) {
         logger.info(JSON.stringify({ event: "market_entry_wait_retained", ...ids, analysisId, entryWait: wait }));
         if (wait.state === "existing") await tradeResults.logOutcome(analysisId, "analysis", {

@@ -20,7 +20,7 @@ import { makeTradeResultLog, readTradeSettlement } from "./trade-result-log.js";
 import { loadAnalysisArchiveConfig } from "./oss-config.js";
 import { drainTradeReconciliation, queueHistoricalReconciliation, RECONCILE_TRIGGER, validateReconciliationTimer } from "./trade-reconciliation.js";
 import { analysisIdPattern, attachAutomaticScanArchive, AUTO_ANALYSIS_TRIGGER, readAutomaticScanRows,
-  readLinkedAnalysisArchive, readLinkedExecution, runAutoAnalysis, validateAutoAnalysisTimer } from "./auto-analysis.js";
+  readLinkedAnalysisArchive, readLinkedExecution, runAutoAnalysis, validateAutoAnalysisTimer, type AutomaticStrategy } from "./auto-analysis.js";
 
 const ORIGINS = new Set(["https://yanxiao.me", "https://www.yanxiao.me"]);
 const ALLOWED_HEADERS = new Set(["x-jwt-token", "content-type", "accept"]);
@@ -48,10 +48,10 @@ async function body(req: IncomingMessage, ramProbe = false): Promise<Record<stri
 }
 function health() { return { status: "ok", service: "binance-market-signal", codeVersion: SOURCE_COMMIT, nodeMajor: Number(process.versions.node.split(".")[0]) }; }
 export function makeServer({ env = process.env, provider, model, now = Date.now, logger = console, orderFetch = fetch, analysisFetch = fetch,
-  entryRecheckPause }: {
+  entryRecheckPause, automaticStrategy }: {
   env?: Env; provider?: MarketDataProvider; model?: Model; now?: () => number;
   logger?: Pick<Console, "info" | "error">; orderFetch?: typeof fetch; analysisFetch?: typeof fetch;
-  entryRecheckPause?: (ms: number) => Promise<boolean>;
+  entryRecheckPause?: (ms: number) => Promise<boolean>; automaticStrategy?: AutomaticStrategy;
 } = {}) {
   let config: Config | undefined;
   let orderConfig: OrderConfig | undefined;
@@ -136,7 +136,7 @@ export function makeServer({ env = process.env, provider, model, now = Date.now,
         if (timerEvent && input.triggerName === AUTO_ANALYSIS_TRIGGER) {
           const triggeredAt = validateAutoAnalysisTimer(input, now());
           const result = await runAutoAnalysis(requestId, triggeredAt, {
-            env, now, logger, request: analysisFetch, orderRequest: orderFetch,
+            env, now, logger, request: analysisFetch, orderRequest: orderFetch, strategy: automaticStrategy,
             deadline: startedAt + 105_000,
             orderDeadline: startedAt + 115_000,
             acquire: () => {
@@ -145,7 +145,7 @@ export function makeServer({ env = process.env, provider, model, now = Date.now,
               return () => { active = false; };
             },
           });
-          const { m1Trigger, ...outcome } = result;
+          const { m1Trigger, ...outcome } = { m1Trigger: undefined, ...result };
           logger.info(JSON.stringify({ event: "market_auto_analysis_run", requestId, ...outcome,
             m1Triggered: m1Trigger?.triggered, m1Score: m1Trigger?.score, elapsedMs: now() - startedAt }));
           send(200, { requestId, ...result }); return;

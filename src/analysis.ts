@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { AppError } from "./errors.js";
 import { analyzeWithModel, evaluateProposal, RESEARCH_PROMPT_VERSION } from "./model.js";
+import { evaluateFrozenSwing, frozenSwingEntryWindowMs, frozenSwingVersion, type FrozenSwingDecision } from "./frozen-swing.js";
 import type { Config } from "./config.js";
 import type { MarketDataProvider, ModelDecision, ModelResult, Proposal, Snapshot, Style } from "./types.js";
 import { SOURCE_COMMIT } from "./version.js";
@@ -13,12 +14,13 @@ import { DETERMINISTIC_5M_VERSION, DETERMINISTIC_VERSION, deterministicProposal,
 export type Model = typeof analyzeWithModel;
 export type AnalysisStage = "market_snapshot" | "deterministic" | "model" | "proposal_validation" | "quote_verification";
 type DecisionCode = NonNullable<ModelDecision["normalization"]> | "model_watch" | "model_none" | "quote_outside_entry" |
-  "analysis_age" | "quote_stale" | "quote_drift" | "quote_crossed_exit" | "m1_not_triggered" | "m2_no_order";
+  "analysis_age" | "quote_stale" | "quote_drift" | "quote_crossed_exit" | "m1_not_triggered" | "m2_no_order" |
+  FrozenSwingDecision["reason"];
 interface DecisionReason { code: DecisionCode; message: string }
 
 export async function analyze(config: Config, provider: MarketDataProvider, symbol: string, style: Style, signal: AbortSignal,
   model: Model = analyzeWithModel, now: () => number = Date.now, onStage: (stage: AnalysisStage) => void = () => {},
-  onSnapshot?: (snapshot: Snapshot, signal: AbortSignal) => void | Promise<void>) {
+  onSnapshot?: (snapshot: Snapshot, signal: AbortSignal) => void | Promise<void>, automaticSwing = false) {
   const start = now();
   onStage("market_snapshot");
   const snapshot = await provider.snapshot(symbol, signal);
@@ -29,8 +31,14 @@ export async function analyze(config: Config, provider: MarketDataProvider, symb
   let m2Order: M2Order | null = null;
   let m2RejectionDetails: M2RewardRiskRejection | undefined;
   let result: ModelResult;
+  let swingDecision: FrozenSwingDecision | undefined;
   const modelStart = now();
-  if (config.useDeterministicModels) {
+  if (automaticSwing) {
+    onStage("deterministic");
+    const frozen = evaluateFrozenSwing(snapshot);
+    swingDecision = frozen.swing;
+    result = { proposal: frozen.proposal, usage: { inputTokens: null, outputTokens: null } };
+  } else if (config.useDeterministicModels) {
     onStage("deterministic");
     m1Trigger = evaluateM1Trigger(snapshot, style);
     let m2Rejection: string | undefined;
@@ -46,11 +54,16 @@ export async function analyze(config: Config, provider: MarketDataProvider, symb
   }
   const modelEnd = now();
   onStage("proposal_validation");
-  const { proposal: p, decision: validatedDecision } = evaluateProposal(result.proposal, snapshot, false, m2Order !== null);
+  const { proposal: p, decision: validatedDecision } = swingDecision ?
+    { proposal: result.proposal, decision: { modelStatus: result.proposal.status,
+      modelDirection: result.proposal.direction, modelSummary: result.proposal.summary } satisfies ModelDecision } :
+    evaluateProposal(result.proposal, snapshot, false, m2Order !== null);
   const { normalization, ...modelDecision } = result.decision ?? validatedDecision;
   const decisionReasons: DecisionReason[] = [];
   if (normalization) decisionReasons.push({ code: normalization, message: p.summary });
-  else if (config.useDeterministicModels) {
+  else if (swingDecision) {
+    if (!swingDecision.triggered) decisionReasons.push({ code: swingDecision.reason, message: p.summary });
+  } else if (config.useDeterministicModels) {
     if (!m1Trigger?.triggered) decisionReasons.push({ code: "m1_not_triggered", message: p.summary });
     else if (!m2Order) decisionReasons.push({ code: "m2_no_order", message: p.summary });
   } else if (p.status === "watch") decisionReasons.push({ code: "model_watch", message: "模型主动选择观望。" });
@@ -60,8 +73,11 @@ export async function analyze(config: Config, provider: MarketDataProvider, symb
   if (signal.aborted) throw new AppError("REQUEST_TIMEOUT", "请求已取消或超时。", 504);
   const end = now();
   const expiryReasons: DecisionReason[] = [];
-  const driftBps = Math.abs(latest.price - snapshot.quote.price) / snapshot.quote.price * 10000;
-  if (end - start > config.maxAnalysisAgeMs || end - start > p.validForSeconds * 1000) expiryReasons.push({ code: "analysis_age", message: "分析耗时超过本次机会的有效期限。" });
+  const referencePrice = swingDecision?.signalPrice ?? snapshot.quote.price;
+  const driftBps = Math.abs(latest.price - referencePrice) / referencePrice * 10000;
+  const validUntil = Math.min(start + p.validForSeconds * 1000, start + config.maxAnalysisAgeMs,
+    swingDecision ? swingDecision.signalTime + frozenSwingEntryWindowMs : Infinity);
+  if (swingDecision ? end >= validUntil : end > validUntil) expiryReasons.push({ code: "analysis_age", message: "分析耗时超过本次机会的有效期限。" });
   if (end - latest.time > config.maxPriceAgeMs || latest.time > end + 2000) expiryReasons.push({ code: "quote_stale", message: "最终价格未通过新鲜度检查。" });
   if (driftBps > config.maxPriceDriftBps) expiryReasons.push({ code: "quote_drift", message: "分析期间标记价格偏移超过配置阈值。" });
   if (p.direction && p.stopLoss && p.targets.length) {
@@ -84,6 +100,7 @@ export async function analyze(config: Config, provider: MarketDataProvider, symb
   return {
     schemaVersion: 4, analysisId: randomUUID(), symbol, style, status,
     ...(m1Trigger ? { m1Trigger } : {}),
+    ...(swingDecision ? { swingDecision } : {}),
     ...(config.useDeterministicModels ? { decisionSource: "deterministic" as const, m2Order } : {}),
     ...(m2RejectionDetails ? { m2Rejection: m2RejectionDetails } : {}),
     decision: { ...modelDecision, reasons: [...decisionReasons, ...expiryReasons] },
@@ -95,13 +112,14 @@ export async function analyze(config: Config, provider: MarketDataProvider, symb
       chart: snapshot.frames.map(f => ({ interval: f.interval, candles: f.recentCandles.map(candleRow) })),
       initialQuote: snapshot.quote, latestQuote: latest, priceDriftBps: driftBps, openInterest: snapshot.openInterest, source: snapshot.source, warnings: snapshot.warnings },
     timing: { requestedAt: start, completedAt: end, finalQuoteTime: latest.time,
-      validUntil: Math.min(start + p.validForSeconds * 1000, start + config.maxAnalysisAgeMs),
+      validUntil,
       marketMs: modelStart - start, modelMs: config.useDeterministicModels ? 0 : modelEnd - modelStart,
       ...(config.useDeterministicModels ? { deterministicMs: modelEnd - modelStart } : {}),
       verificationMs: end - modelEnd, totalMs: end - start },
-    model: { name: config.useDeterministicModels ? "m1-m2" : config.model,
-      promptVersion: config.useDeterministicModels ? (snapshot.triggerFrame ? DETERMINISTIC_5M_VERSION : DETERMINISTIC_VERSION) :
-        RESEARCH_PROMPT_VERSION, ...result.usage }, codeVersion: SOURCE_COMMIT,
+    model: { name: swingDecision ? "tcn-swing" : config.useDeterministicModels ? "m1-m2" : config.model,
+      promptVersion: swingDecision ? frozenSwingVersion : config.useDeterministicModels ?
+        (snapshot.triggerFrame ? DETERMINISTIC_5M_VERSION : DETERMINISTIC_VERSION) : RESEARCH_PROMPT_VERSION,
+      ...result.usage }, codeVersion: SOURCE_COMMIT,
     notes: [config.useDeterministicModels ? "手动交易须复核价格并确认委托。" : "百炼结果用于研究比较。",
       "盈亏比按入场区间不利端估算，未计手续费、滑点和资金费。"],
   };

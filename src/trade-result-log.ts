@@ -55,12 +55,13 @@ export function makeTradeResultLog(env: Env, now: () => number, request: typeof 
   }
   return {
     async logDecision(result: Analysis, snapshot: Snapshot, context: DecisionContext) {
-      if (result.decisionSource !== "deterministic" || !result.m1Trigger) return;
+      if (result.decisionSource !== "deterministic" || !(result.m1Trigger || result.swingDecision)) return;
       await write("decision", result.analysisId, tradeDecisionPath(result.analysisId), {
         ...context, symbol: result.symbol, style: result.style, asOf: snapshot.asOf,
         decidedAt: result.timing.completedAt, validUntil: result.timing.validUntil,
         codeVersion: result.codeVersion, deterministicVersion: result.model.promptVersion,
         decisionSource: result.decisionSource, m1: result.m1Trigger, m2: result.m2Order ?? null,
+        ...(result.swingDecision ? { swingDecision: result.swingDecision } : {}),
         ...(result.m2Rejection ? { m2Rejection: result.m2Rejection } : {}),
         status: result.status, decision: result.decision, opportunity: result.opportunity, snapshot,
         latestQuote: result.market.latestQuote, priceDriftBps: result.market.priceDriftBps,

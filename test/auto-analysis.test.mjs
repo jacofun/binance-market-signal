@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { AUTO_ANALYSIS_TRIGGER, reserveAutoAnalysisSlot } from "../build/auto-analysis.js";
 import { INTERVAL_MS } from "../build/market.js";
@@ -14,6 +15,7 @@ const tradeLogs = `${archive}/records/trade-results/v1`;
 const reconcileQueue = "/private/market-signal-orders/v1/demo/reconciliation-v1/queue/";
 const archiveRecord = key => key.startsWith(`${archive}/records/`) && !key.startsWith(tradeLogs);
 const demoHost = "demo-fapi.binance.com";
+const frozenFixture = JSON.parse(readFileSync(new URL("./fixtures/swing-tcn-btcusdt.json", import.meta.url), "utf8"));
 const scanId = "f33b92e5-7ade-471a-b3c4-d638b5e1b542";
 const legacyAnalysisId = "e547a3bc-f391-422e-a5e4-45082bff7f83";
 
@@ -92,7 +94,20 @@ async function testServer(t, limit, state = { now: NOW + 5000 }, objects = new M
     }
     assert.ok(url.pathname.endsWith("/klines"), url.pathname);
     const interval = url.searchParams.get("interval");
-    const rows = candles(interval, Number(url.searchParams.get("endTime")), state);
+    const endTime = Number(url.searchParams.get("endTime"));
+    if (state.frozen) {
+      assert.notEqual(interval, "5m");
+      assert.equal(url.searchParams.get("limit"), "202");
+      const shift = endTime - Math.floor(frozenFixture.signalTime / INTERVAL_MS[interval]) * INTERVAL_MS[interval];
+      const rows = frozenFixture.klines[interval].map(row => {
+        const updated = row.slice();
+        updated[0] += shift;
+        updated[6] += shift;
+        return updated;
+      });
+      return Response.json(state.missingPredecessor ? rows.slice(1) : rows);
+    }
+    const rows = candles(interval, endTime, state);
     if (interval === "5m" && ++reads5m === 1 && state.delayClose) rows.splice(199, 1);
     return Response.json(rows);
   };
@@ -176,6 +191,8 @@ async function testServer(t, limit, state = { now: NOW + 5000 }, objects = new M
       SIGNAL_ORDER_MODE: "demo", BINANCE_BASE_URL: `https://${demoHost}`, SIGNAL_ORDER_MAX_RISK_USDT: state.maxRisk,
       BINANCE_API_KEY: "test-binance-apikey", BINANCE_API_SECRET: "test-binance-secret" },
     now: () => state.now, analysisFetch, orderFetch,
+    // Legacy fixtures continue to exercise existing waiting plans and reconciliation.
+    automaticStrategy: state.frozen ? undefined : "legacy",
     entryRecheckPause: async ms => state.pollPause ? state.pollPause(ms) : false,
     model: async () => assert.fail("timer called the model"),
     logger: { info: line => logs.push(JSON.parse(line)), error: line => logs.push(JSON.parse(line)) },
@@ -830,4 +847,104 @@ test("upgrading within the same day preserves the old 15m slot claim and quota",
   assert.equal((await app.invoke()).status, "duplicate");
   app.state.now += period;
   assert.equal((await app.invoke()).status, "daily_limit");
+});
+
+function frozenState(overrides = {}) {
+  const price = frozenFixture.klines["15m"].at(-1)[4];
+  return { frozen: true, autoOrder: true, execution: true, maxRisk: "10",
+    now: frozenFixture.signalTime + 5000, mark: price,
+    bidPrice: (price - 0.1).toFixed(1), askPrice: (price + 0.1).toFixed(1), ...overrides };
+}
+
+test("production timer reproduces a held-out TCN signal and submits through the existing IOC and protection mechanism", async t => {
+  const app = await testServer(t, "5", frozenState());
+  // Recovery heartbeat is required even for the first model-backed order.
+  assert.equal((await app.recover()).http, 200);
+  const completed = await app.invoke();
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.order.protection, "active");
+  const archived = app.saved(completed.analysisId);
+  assert.equal(archived.schemaVersion, 4);
+  assert.equal(archived.model.name, "tcn-swing");
+  assert.equal(archived.status, "candidate");
+  assert.equal(archived.swingDecision.type, "pullback");
+  assert.equal(archived.swingDecision.direction, "long");
+  assert.equal(archived.swingDecision.threshold, -0.04881670773029327);
+  assert.ok(Math.abs(archived.swingDecision.expectedNetR - frozenFixture.expected.expectedNetR) < 1e-6);
+  assert.ok(Math.abs(archived.swingDecision.targetProbability - frozenFixture.expected.targetProbability) < 1e-6);
+  assert.equal(archived.opportunity.stopLoss, frozenFixture.expected.stop);
+  assert.equal(archived.opportunity.targets[0].price, frozenFixture.expected.target);
+  assert.equal(archived.timing.validUntil, frozenFixture.signalTime + INTERVAL_MS["1m"]);
+  assert.equal(archived.automaticAnalysis.candleInterval, "15m");
+  assert.equal(archived.m1Trigger, undefined);
+  assert.equal(archived.m2Order, null);
+  assert.ok(archived.market.chart.every(frame => frame.candles.length === 200));
+  const decision = app.decision(completed.analysisId);
+  assert.deepEqual(decision.swingDecision, archived.swingDecision);
+  assert.equal(Object.keys(decision.snapshot.modelPriorCloses).length, 3);
+  assert.deepEqual(app.submissions.map(p => p.type), ["LIMIT", "STOP_MARKET", "TAKE_PROFIT_MARKET"]);
+  assert.equal(app.submissions[0].timeInForce, "IOC");
+  assert.equal(app.submissions[1].workingType, "MARK_PRICE");
+  assert.equal(app.submissions[2].workingType, "MARK_PRICE");
+  assert.equal(Number(app.submissions[1].triggerPrice), frozenFixture.expected.stop);
+  assert.equal(Number(app.submissions[2].triggerPrice), frozenFixture.expected.target);
+  assert.equal((await app.invoke()).status, "duplicate");
+  assert.equal(app.submissions.length, 3);
+
+  const scans = await app.post("/scans", { version: 5 }, app.ticket());
+  assert.equal(scans.http, 200);
+  const row = scans.data.records.find(record => record.analysisId === completed.analysisId);
+  assert.equal(row.candleInterval, "15m");
+  assert.deepEqual(row.swingDecision, archived.swingDecision);
+  assert.equal(row.exportAnalysisId, completed.analysisId);
+});
+
+test("frozen automatic analysis skips other timer boundaries, expires after one minute and requires the prior candle", async t => {
+  const app = await testServer(t, "5", frozenState({ autoOrder: false, execution: false }));
+  app.state.now = frozenFixture.signalTime + INTERVAL_MS["5m"] + 5000;
+  assert.equal((await app.invoke()).status, "off_boundary");
+  app.state.now = frozenFixture.signalTime + INTERVAL_MS["1m"];
+  assert.equal((await app.invoke(frozenFixture.signalTime + 5000)).status, "stale");
+  assert.deepEqual(app.marketCalls, []);
+  app.state.now = frozenFixture.signalTime + 5000;
+  app.state.missingPredecessor = true;
+  const failed = await app.invoke();
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.errorCode, "INVALID_MARKET_DATA");
+  assert.deepEqual(app.submissions, []);
+});
+
+test("the frozen signal stays out of the legacy waiting flow when the quote is outside the ATR entry range", async t => {
+  const base = frozenState();
+  const app = await testServer(t, "5", { ...base, mark: base.mark + 180 });
+  const completed = await app.invoke();
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.order.code, "AUTO_ORDER_NOT_CANDIDATE");
+  const saved = app.saved(completed.analysisId);
+  assert.equal(saved.status, "watch");
+  assert.match(saved.decision.reasons[0].code, /^quote_outside_entry$/);
+  assert.deepEqual(app.submissions, []);
+  assert.ok(![...app.objects.keys()].some(path => path.includes("/entry-waits/")));
+});
+
+test("same-direction swing cooldown is atomic and crosses Beijing midnight even when the first score was below threshold", async () => {
+  const objects = new Map();
+  const store = {
+    readJsonLines: async path => (objects.get(path) ?? "").split("\n").filter(Boolean).map(JSON.parse),
+    appendJsonLineAt: async (path, row, position) => {
+      const current = objects.get(path) ?? "";
+      if (Buffer.byteLength(current) !== position) return Buffer.byteLength(current);
+      objects.set(path, current + JSON.stringify(row) + "\n");
+      return null;
+    },
+  };
+  const noon = Date.parse("2026-01-01T15:45:00Z");
+  const reserve = (time, direction, triggered = true) =>
+    reserveAutoAnalysisSlot(store, time, 10, triggered, undefined, "15m", direction);
+  assert.equal(await reserve(noon, "long", false), "no_trigger");
+  const sameCut = noon + INTERVAL_MS["15m"];
+  const concurrent = await Promise.all([reserve(sameCut, "long"), reserve(sameCut, "long")]);
+  assert.deepEqual(concurrent.sort(), ["duplicate", "swing_cooldown"]);
+  assert.equal(await reserve(noon + 2 * INTERVAL_MS["15m"], "short"), "reserved");
+  assert.equal(await reserve(noon + INTERVAL_MS["1h"], "long"), "reserved");
 });
