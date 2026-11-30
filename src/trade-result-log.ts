@@ -61,6 +61,7 @@ export function makeTradeResultLog(env: Env, now: () => number, request: typeof 
         decidedAt: result.timing.completedAt, validUntil: result.timing.validUntil,
         codeVersion: result.codeVersion, deterministicVersion: result.model.promptVersion,
         decisionSource: result.decisionSource, m1: result.m1Trigger, m2: result.m2Order ?? null,
+        ...(result.m2Rejection ? { m2Rejection: result.m2Rejection } : {}),
         status: result.status, decision: result.decision, opportunity: result.opportunity, snapshot,
         latestQuote: result.market.latestQuote, priceDriftBps: result.market.priceDriftBps,
       });

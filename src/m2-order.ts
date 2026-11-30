@@ -5,7 +5,7 @@ import { blockingTargetObstacle, hourlyAtr, swingStructureZones, zoneUsable } fr
 import type { PriceZone, Proposal, Snapshot, Style, TriggerInterval } from "./types.js";
 
 export const DETERMINISTIC_VERSION = "deterministic-m1-m2-v4-swing";
-export const DETERMINISTIC_5M_VERSION = "deterministic-m1-m2-v5-swing-5m";
+export const DETERMINISTIC_5M_VERSION = "deterministic-m1-m2-v6-swing-5m";
 export const minimumM2RewardToRisk = 1.5;
 const thresholds = {
   referenceHalfWidthAtr: 0.15,
@@ -34,6 +34,19 @@ export interface M2Order {
   };
 }
 
+export interface M2RewardRiskRejection {
+  code: "insufficient_first_target_r";
+  direction: M2Order["direction"];
+  entryZoneId: string;
+  targetZoneId: string;
+  stopLoss: number;
+  firstTarget: number;
+  riskRange: M2Order["entryRange"];
+  requiredEntryBound: number;
+  bestR: number;
+  minimumR: number;
+}
+
 export function betterEntryQuoteLimit(direction: M2Order["direction"], entry: M2Order["entryRange"],
   stop: number, zone: PriceZone, atr: number, tickSize: number) {
   const long = direction === "long";
@@ -50,8 +63,8 @@ export function betterEntryQuoteLimit(direction: M2Order["direction"], entry: M2
 }
 
 export function generateM2Order(snapshot: Snapshot, m1Result: M1Result, style?: string,
-  onRejection?: (reason: string) => void): M2Order | null {
-  const reject = (reason: string) => { onRejection?.(reason); return null; };
+  onRejection?: (reason: string, details?: M2RewardRiskRejection) => void): M2Order | null {
+  const reject = (reason: string, details?: M2RewardRiskRejection) => { onRejection?.(reason, details); return null; };
   const priceText = (value: number) => String(Number(value.toFixed(8)));
   const signal = m1Result.keyFeatures;
   const { direction } = signal;
@@ -123,7 +136,17 @@ export function generateM2Order(snapshot: Snapshot, m1Result: M1Result, style?: 
       const boundary = stopLoss + (price - stopLoss) / (1 + thresholds.minFirstTargetR);
       const rewardRange = tickPriceRange(long ? riskRange.min : Math.max(riskRange.min, boundary),
         long ? Math.min(riskRange.max, boundary) : riskRange.max, tickSize);
-      if (!rewardRange) return reject(`按结构止损 ${stopLoss} 和首个目标 ${price} 反推，关键区内没有达到 ${thresholds.minFirstTargetR.toFixed(2)}R 的入场价。`);
+      if (!rewardRange) {
+        const required = long ? tickPriceRange(minPrice, boundary, tickSize)?.max :
+          tickPriceRange(boundary, maxPrice, tickSize)?.min;
+        const bestR = ((price - bestEntry) * side) / ((bestEntry - stopLoss) * side);
+        const requiredEntryBound = required ?? boundary;
+        return reject(`按结构止损 ${stopLoss} 和首个目标 ${price} 反推，关键区内没有达到 ${thresholds.minFirstTargetR.toFixed(2)}R 的入场价。` +
+          `距止损合规的区间为 ${riskRange.min}–${riskRange.max}，最优为 ${bestR.toFixed(3)}R。` +
+          `达标入场价须${long ? "不高于" : "不低于"} ${priceText(requiredEntryBound)}。`,
+        { code: "insufficient_first_target_r", direction, entryZoneId: zone.id, targetZoneId: targetZone.id,
+          stopLoss, firstTarget: price, riskRange, requiredEntryBound, bestR, minimumR: thresholds.minFirstTargetR });
+      }
       const maxTargetDistance = thresholds.maxTargetDistanceAtr * atr;
       entryRange = tickPriceRange(long ? Math.max(rewardRange.min, price - maxTargetDistance) : rewardRange.min,
         long ? rewardRange.max : Math.min(rewardRange.max, price + maxTargetDistance), tickSize) ?? undefined;
@@ -183,13 +206,15 @@ export function deterministicProposal(snapshot: Snapshot, trigger: M1Result, ord
       counterarguments: [], validForSeconds: thresholds.validForSeconds, research };
   }
   const { entryRange, stopLoss, direction, takeProfits, keyFeatures } = order;
+  const evidence = trigger.keyFeatures.reversalConfirmation?.state === "reclaimed" ?
+    "M1 已收到 5m 关键区收复确认" : `M1 已使用 ${keyFeatures.triggerInterval} 收盘证据触发`;
   const title = direction === "long" ? "规则做多候选" : "规则做空候选";
   return {
     status: "candidate", direction, title,
     summary: `${title}。M1 得分 ${trigger.score}，使用 1 小时 ATR 和 1 小时或 4 小时结构定价，首个目标对应 ${order.riskReward.toFixed(2)}R。`,
     entry: entryRange, stopLoss,
     targets: takeProfits.map(({ price, zoneId }) => ({ price, zoneId, reason: "对向确认区域的近端可用价位。" })),
-    triggerConditions: [`M1 已使用 ${keyFeatures.triggerInterval} 收盘证据触发，入场前复核标记价格位于 ${entryRange.min}–${entryRange.max}。`],
+    triggerConditions: [`${evidence}，入场前复核标记价格位于 ${entryRange.min}–${entryRange.max}。`],
     invalidationConditions: [`【未入场失效】标记价格触及止损价 ${stopLoss} 或越过首个目标。`, "【持仓提前退出】按原定结构止损及目标复核。"],
     evidence: [{ metric: `${keyFeatures.triggerInterval}.volumePrice`, reason: `最新收盘量比为 ${keyFeatures.rvol20.toFixed(2)}。` },
       { metric: keyFeatures.entryZoneId, reason: "同向确认区域提供入场与结构失效参考。" }],

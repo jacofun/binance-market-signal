@@ -47,16 +47,39 @@ test("a rapid 5m reversal requires a later structural close and fires once on ei
   }
 });
 
-test("a break of the reaction low or a close through support invalidates the 5m idea", () => {
-  for (const broken of [[10000, 10015, 9970], [9978, 10015, 9976]]) {
-    const invalidated = evaluateM1Trigger(reversalSnapshot([broken, [10030, 10035, 9990]]));
-    assert.equal(invalidated.triggered, false);
-    assert.equal(invalidated.keyFeatures.reversalConfirmation.state, "invalidated");
-  }
+test("a breach of the original wick extreme or expiry prevents a later entry signal", () => {
+  const invalidated = evaluateM1Trigger(reversalSnapshot([[10000, 10015, 9970], [10030, 10035, 9990]]));
+  assert.equal(invalidated.triggered, false);
+  assert.equal(invalidated.keyFeatures.reversalConfirmation.state, "invalidated");
   const stall = [10015, 10035, 9990];
   const expired = evaluateM1Trigger(reversalSnapshot([stall, stall, stall, [10030, 10035, 9990]]));
   assert.equal(expired.triggered, false);
   assert.equal(expired.keyFeatures.reversalConfirmation, undefined);
+});
+
+test("a subsequent 5m close can reclaim a zone without breaking the original signal extreme", () => {
+  const breach = [9978, 10002, 9976];
+  const insideOnly = [9998, 10010, 9985];
+  const lowerLow = [10005, 10010, 9976];
+  const recovered = [10005, 10010, 9985];
+  for (const short of [false, true]) {
+    for (const bars of [[breach], [breach, insideOnly], [breach, lowerLow]]) {
+      const pending = evaluateM1Trigger(reversalSnapshot(bars, short));
+      assert.equal(pending.triggered, false);
+      assert.equal(pending.keyFeatures.reversalConfirmation.state, "invalidated");
+    }
+    const market = reversalSnapshot([breach, recovered], short);
+    const result = evaluateM1Trigger(market);
+    assert.equal(result.triggered, true);
+    assert.equal(result.keyFeatures.direction, short ? "short" : "long");
+    assert.equal(result.keyFeatures.lastCloseTime, market.triggerFrame.lastCloseTime);
+    assert.ok(result.reasons.includes("reversal_confirmation_reclaimed"));
+    assert.equal(result.keyFeatures.reversalConfirmation.zoneBoundary, short ? 10020 : 9980);
+    assert.equal(result.keyFeatures.reversalConfirmation.boundaryBreakCloseTime, market.triggerCandles.at(-2).closeTime);
+    const repeated = evaluateM1Trigger(reversalSnapshot([breach, recovered, recovered], short));
+    assert.equal(repeated.triggered, false);
+    assert.equal(repeated.keyFeatures.reversalConfirmation.state, "already_confirmed");
+  }
 });
 
 test("aligned closed-bar trends, sufficient volume and support produce a repeatable 100 score", () => {

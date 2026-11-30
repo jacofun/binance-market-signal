@@ -43,11 +43,23 @@ export interface ValidationDetails {
   tickSize?: number;
 }
 
+interface MarkPriceHistoryDetails {
+  reason: "invalid_window" | "unexpected_response" | "row_count" | "row_time" | "row_price";
+  firstOpenTime: number;
+  endTime: number;
+  expectedCount: number;
+  actualCount?: number;
+  rowIndex?: number;
+  actualOpenTime?: number;
+  actualCloseTime?: number;
+}
+
 interface ErrorOptionsForLogs extends ErrorOptions {
   configurationField?: string;
   validation?: ValidationDetails;
   marketEndpoint?: string;
   marketHttpStatus?: number;
+  markPriceHistory?: MarkPriceHistoryDetails;
 }
 
 export class AppError extends Error {
@@ -55,6 +67,7 @@ export class AppError extends Error {
   validation?: ValidationDetails;
   marketEndpoint?: string;
   marketHttpStatus?: number;
+  markPriceHistory?: MarkPriceHistoryDetails;
 
   constructor(public code: string, message: string, public status = 400, public retryAfter?: number,
     public upstream?: ModelFailureDetails | ModelOutputDetails, options?: ErrorOptionsForLogs) {
@@ -64,6 +77,7 @@ export class AppError extends Error {
     this.validation = options?.validation;
     this.marketEndpoint = options?.marketEndpoint;
     this.marketHttpStatus = options?.marketHttpStatus;
+    this.markPriceHistory = options?.markPriceHistory;
   }
 }
 

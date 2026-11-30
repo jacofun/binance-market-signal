@@ -104,6 +104,9 @@ test("deterministic HTTP analysis needs no LLM configuration and handles every d
   assert.equal(noOrder.status, "watch");
   assert.equal(noOrder.decision.reasons[0].code, "m2_no_order");
   assert.equal(noOrder.m2Order, null);
+  assert.equal(noOrder.m2Rejection.code, "insufficient_first_target_r");
+  assert.ok(noOrder.m2Rejection.requiredEntryBound < noOrder.m2Rejection.riskRange.min);
+  assert.ok(noOrder.m2Rejection.bestR < noOrder.m2Rejection.minimumR);
   assert.equal(noOrder.opportunity.entry, null);
   assert.equal(noOrder.orderPermit, undefined);
 

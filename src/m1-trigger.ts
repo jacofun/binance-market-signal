@@ -1,7 +1,7 @@
 import { atrSeries } from "./features.js";
 import { distanceToZone, effectiveKind } from "./price-zones.js";
 import { structureZones, zoneUsable } from "./research.js";
-import type { Frame, Snapshot, Style, TriggerInterval } from "./types.js";
+import type { Candle, Frame, Snapshot, Style, TriggerInterval } from "./types.js";
 
 const thresholds = {
   minRvol20: 1.2,
@@ -83,22 +83,37 @@ function fiveMinuteReversal(snapshot: Snapshot, short: Frame, latestDirection: D
     const reclaim = long ? Math.max(signal.high, bars[i - 1]!.high) : Math.min(signal.low, bars[i - 1]!.low);
     const invalidationPrice = long ? signal.low : signal.high;
     const zoneBoundary = long ? zone.lower : zone.upper;
-    let state: "pending" | "invalidated" | "confirmed" | "already_confirmed" = "pending";
+    let state: "pending" | "invalidated" | "confirmed" | "reclaimed" | "already_confirmed" = "pending";
     let confirmationCloseTime: number | undefined;
+    let boundaryBreak: Candle | undefined;
     for (const bar of bars.slice(i + 1)) {
       const extreme = long ? bar.low : bar.high;
-      if ((extreme - invalidationPrice) * side < 0 || (bar.close - zoneBoundary) * side < 0) {
+      const distanceFromWick = (extreme - invalidationPrice) * side;
+      if (distanceFromWick < 0) {
         state = "invalidated";
         break;
       }
-      if ((extreme - invalidationPrice) * side > 0 && (bar.close - reclaim) * side > 0) {
-        confirmationCloseTime = bar.closeTime;
-        state = bar === bars.at(-1) ? "confirmed" : "already_confirmed";
-        break;
+      const distanceFromZone = (bar.close - zoneBoundary) * side;
+      if (distanceFromZone < 0) {
+        state = "invalidated";
+        boundaryBreak = bar;
+        continue;
       }
+      if (distanceFromWick <= 0) continue;
+      if (boundaryBreak) {
+        const breakExtreme = long ? boundaryBreak.low : boundaryBreak.high;
+        const breakOpposite = long ? boundaryBreak.high : boundaryBreak.low;
+        if (distanceFromZone === 0 || (extreme - breakExtreme) * side <= 0 ||
+          (bar.close - breakOpposite) * side <= 0) continue;
+      } else if ((bar.close - reclaim) * side <= 0) continue;
+      confirmationCloseTime = bar.closeTime;
+      state = bar !== bars.at(-1) ? "already_confirmed" : boundaryBreak ? "reclaimed" : "confirmed";
+      break;
     }
     return { direction, confirmation: { state, signalRvol20: evidence?.volumeRatio20 ?? null,
-      signalCloseTime: signal.closeTime, pressureAtr, reclaim, invalidationPrice, confirmationCloseTime } };
+      signalCloseTime: signal.closeTime, pressureAtr, reclaim, invalidationPrice, confirmationCloseTime,
+      ...(boundaryBreak ? { zoneId: zone.id, zoneBoundary, boundaryBreakCloseTime: boundaryBreak.closeTime,
+        recoveryReference: long ? boundaryBreak.high : boundaryBreak.low } : {}) } };
   }
   return null;
 }
@@ -159,8 +174,9 @@ export function evaluateM1Trigger(snapshot: Snapshot, style: string = "neutral")
   reasons.push(atrInRange ? "atr_in_range" : atrPct === null ? "atr_unavailable" : "atr_out_of_range");
 
   if (reversal) reasons.push(`reversal_confirmation_${reversal.confirmation.state}`);
+  const confirmation = reversal?.confirmation.state;
   const triggered = setup !== null && nearZone && atrInRange && score >= thresholds.triggerScore &&
-    (!reversal || reversal.confirmation.state === "confirmed");
+    (!confirmation || confirmation === "confirmed" || confirmation === "reclaimed");
   return {
     triggered, score, reasons,
     keyFeatures: { asOf: snapshot.asOf, lastCloseTime: triggerFrame.lastCloseTime, triggerInterval, style: focus, marketState, setup,
