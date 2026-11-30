@@ -43,7 +43,7 @@ const makeMock = () => {
   const calls = [];
   const state = { clock: NOW, markPrice: "10000", notional: "5", quoteAge: 0, tickSize: "0.1", orders: new Map(),
     positions: [], entryQty: "0.001", entryStatus: "FILLED", entryFault: "", stopFault: "", targetFault: "", versioning: "",
-    failIntent: false, failTemporary: false, failEntryCancel: false };
+    failIntent: false, failTemporary: false, failEntryCancel: false, entryFills: null, closeFault: "" };
   async function mockFetch(url, options) {
     const u = new URL(url);
     const { headers, method } = options;
@@ -51,7 +51,8 @@ const makeMock = () => {
     assert.equal(options.redirect, "error");
     if (u.hostname.endsWith(".aliyuncs.com")) {
       assert.equal(u.hostname, "orders-bucket.oss-cn-hangzhou.aliyuncs.com");
-      assert.match(headers.authorization, /^OSS4-HMAC-SHA256 Credential=test-oss-key\/20261118\/cn-hangzhou\/oss\/aliyun_v4_request,Signature=[a-f0-9]{64}$/);
+      const date = new Date(state.clock).toISOString().slice(0, 10).replaceAll("-", "");
+      assert.match(headers.authorization, new RegExp(`^OSS4-HMAC-SHA256 Credential=test-oss-key/${date}/cn-hangzhou/oss/aliyun_v4_request,Signature=[a-f0-9]{64}$`));
       if (u.search === "?versioning") return new Response(`<VersioningConfiguration>${state.versioning}</VersioningConfiguration>`);
       if (method === "PUT") {
         if (state.failIntent && u.pathname.endsWith("/intent.json")) return new Response(null, { status: 503, headers: ossHeader });
@@ -85,6 +86,12 @@ const makeMock = () => {
       askQty: "0.50", bidQty: "0.50", time: state.clock - state.quoteAge });
     if (u.pathname.endsWith("/dual")) return Response.json({ dualSidePosition: true });
     if (u.pathname.endsWith("/positionRisk")) return Response.json(state.positions);
+    if (u.pathname.endsWith("/userTrades")) {
+      const fills = state.entryFills ?? [...state.orders.values()].filter(order => Number(order.executedQty) && order.entryTime)
+        .map(order => ({ symbol: order.symbol, orderId: order.orderId, positionSide: order.positionSide, side: order.side, time: order.entryTime }));
+      return Response.json(fills.filter(fill => params.has("orderId") ? String(fill.orderId) === params.get("orderId") :
+        Number(params.get("startTime")) <= fill.time && fill.time <= Number(params.get("endTime"))));
+    }
     if (u.pathname.endsWith("/openOrders") || u.pathname.endsWith("/openAlgoOrders")) return Response.json([]);
     const algo = u.pathname.endsWith("/algoOrder");
     assert.ok(algo || u.pathname.endsWith("/order"));
@@ -100,10 +107,23 @@ const makeMock = () => {
         if (fault === "unknown") return Response.json({ code: -1007 }, { status: 503 });
         return Response.json(order);
       }
-      if (state.entryFault === "rejected") return Response.json({ code: -2019 }, { status: 400 });
       const clientOrderId = params.get("newClientOrderId");
+      if (clientOrderId.startsWith("msx")) {
+        if (state.closeFault === "not_received") return Response.json({ code: -1007 }, { status: 503 });
+        const quantity = params.get("quantity");
+        const position = state.positions.find(row => row.positionSide === params.get("positionSide"));
+        assert.equal(Number(quantity), Math.abs(Number(position.positionAmt)));
+        const pending = state.closeFault === "unknown_pending";
+        const close = { symbol: "BTCUSDT", orderId: state.orders.size + 100, clientOrderId,
+          type: "MARKET", side: params.get("side"), positionSide: params.get("positionSide"), origQty: quantity,
+          status: pending ? "NEW" : "FILLED", executedQty: pending ? "0" : quantity, avgPrice: "10001" };
+        state.orders.set(clientOrderId, close);
+        if (!pending) state.positions = [];
+        return pending ? Response.json({ code: -1007 }, { status: 503 }) : Response.json(close);
+      }
+      if (state.entryFault === "rejected") return Response.json({ code: -2019 }, { status: 400 });
       const entry = { symbol: "BTCUSDT", orderId: 45, clientOrderId, status: state.entryStatus,
-        positionSide: params.get("positionSide"), side: params.get("side"), executedQty: state.entryQty, avgPrice: "10000.1" };
+        positionSide: params.get("positionSide"), side: params.get("side"), executedQty: state.entryQty, avgPrice: "10000.1", entryTime: state.clock };
       state.orders.set(clientOrderId, entry);
       if (Number(state.entryQty)) state.positions = [{ symbol: "BTCUSDT", positionSide: entry.positionSide,
         positionAmt: entry.positionSide === "SHORT" ? "-" + state.entryQty : state.entryQty }];
@@ -520,6 +540,131 @@ test("a failed remaining-limit cancellation keeps the lock and protects the obse
   assert.equal((await app.recover()).data.protection.state, "active");
   assert.deepEqual(mutations(app).filter(call => call.method === "POST").map(call => call.params.get("type")),
     ["LIMIT", "STOP_MARKET", "TAKE_PROFIT_MARKET"]);
+});
+
+const hour = 3600000;
+const expiryOrders = app => mutations(app).filter(call => call.params.get("newClientOrderId")?.startsWith("msx"));
+
+test("maximum hold defaults to 36 hours and accepts a positive fractional hour", () => {
+  assert.equal(loadOrderConfig(settings).maxHoldMs, 36 * hour);
+  assert.equal(loadOrderConfig({ ...settings, SIGNAL_ORDER_MAX_HOLD_HOURS: "0.5" }).maxHoldMs, hour / 2);
+  for (const value of ["0", "-1", "Infinity", "36h"]) {
+    assert.throws(() => loadOrderConfig({ ...settings, SIGNAL_ORDER_MAX_HOLD_HOURS: value }),
+      { code: "ORDER_CONFIGURATION", configurationField: "SIGNAL_ORDER_MAX_HOLD_HOURS" });
+  }
+});
+
+test("the default expiry closes the remaining short from the first conditional child fill", async t => {
+  const { app, order } = await pendingFixture(t, "conditional", "short");
+  const parent = app.state.orders.get(order.clientId);
+  parent.algoStatus = "FINISHED";
+  parent.actualOrderId = "99";
+  app.state.orders.set("conditional-child", { symbol: "BTCUSDT", orderId: 99, positionSide: "SHORT", side: "SELL",
+    status: "PARTIALLY_FILLED", executedQty: "0.004", avgPrice: "9996", updateTime: NOW + 120000 });
+  app.state.entryFills = [65000, 5000].map(offset => ({
+    symbol: "BTCUSDT", orderId: 99, positionSide: "SHORT", side: "SELL", time: NOW + offset,
+  }));
+  app.state.positions = [{ symbol: "BTCUSDT", positionSide: "SHORT", positionAmt: "-0.004" }];
+  app.state.clock = NOW + 120000;
+  const { data: open } = await app.recover();
+  assert.equal(open.childStatus, "CANCELED");
+  assert.equal(open.protection.state, "active");
+  assert.ok(app.calls.some(call => call.path === "/fapi/v1/userTrades" && call.params.get("orderId") === "99"));
+
+  const stop = app.state.orders.get(open.protection.stop.clientId);
+  const target = app.state.orders.get(open.protection.target.clientId);
+  app.state.positions[0].positionAmt = "-0.00300000";
+  app.state.clock = NOW + 36 * hour;
+  await app.recover();
+  assert.equal(expiryOrders(app).length, 0);
+  app.state.clock += 60000;
+  const results = await Promise.all([app.recover(), app.recover()]);
+  assert.ok(results.some(result => result.data.reason === "recovery_slot_busy"));
+  assert.equal(expiryOrders(app).length, 1);
+  const [{ path, params }] = expiryOrders(app);
+  assert.equal(path, "/fapi/v1/order");
+  assert.equal(params.get("type"), "MARKET");
+  assert.equal(params.get("side"), "BUY");
+  assert.equal(params.get("positionSide"), "SHORT");
+  assert.equal(params.get("quantity"), "0.003");
+  assert.equal(params.has("reduceOnly"), false);
+  assert.equal(stop.algoStatus, "NEW");
+  assert.equal(target.algoStatus, "NEW");
+
+  app.state.clock += 60000;
+  await app.recover();
+  assert.equal(stop.algoStatus, "NEW");
+  app.state.clock += 60000;
+  assert.equal((await app.recover()).data.protection.state, "closed");
+  assert.equal(expiryOrders(app).length, 1);
+  assert.equal(stop.algoStatus, "CANCELED");
+  assert.equal(target.algoStatus, "CANCELED");
+  assert.equal(app.objects.has("/private/market-signal-orders/v1/demo/locks/btcusdt.json"), false);
+});
+
+test("expiry queries uncertain market closes and retries only the verified remainder", async t => {
+  const app = await start(t, { SIGNAL_ORDER_EXECUTE: "true", SIGNAL_ORDER_MAX_HOLD_HOURS: "0.5" });
+  const { data: plan } = await app.request({ action: "demo-plan", direction: "long" }, readToken());
+  await app.recover();
+  const { data: preview } = await app.request({ action: "preview", permit: plan.orderPermit }, readToken());
+  app.state.entryQty = "0.006";
+  const { data: open } = await app.submit(entryDraft(preview));
+  assert.equal(open.protection.state, "active");
+  app.state.clock = NOW + hour / 2 - 60000;
+  await app.recover();
+  assert.equal(expiryOrders(app).length, 0);
+
+  app.state.closeFault = "not_received";
+  app.state.clock += 60000;
+  await app.recover();
+  const missingId = expiryOrders(app)[0].params.get("newClientOrderId");
+  app.state.closeFault = "unknown_pending";
+  app.state.clock += 60000;
+  await app.recover();
+  const pendingId = expiryOrders(app)[1].params.get("newClientOrderId");
+  assert.notEqual(pendingId, missingId);
+  assert.ok(app.calls.some(call => call.method === "GET" && call.params.get("origClientOrderId") === missingId));
+  app.state.clock += 60000;
+  await app.recover();
+  assert.equal(expiryOrders(app).length, 2);
+
+  const pending = app.state.orders.get(pendingId);
+  pending.status = "EXPIRED";
+  pending.executedQty = "0.002";
+  app.state.clock += 60000;
+  await app.recover();
+  assert.equal(expiryOrders(app).length, 2);
+  assert.equal(app.state.orders.get(open.protection.stop.clientId).algoStatus, "NEW");
+
+  app.state.closeFault = "";
+  app.state.positions[0].positionAmt = "0.004";
+  app.state.clock += 60000;
+  await app.recover();
+  assert.equal(expiryOrders(app).length, 3);
+  const { params } = expiryOrders(app)[2];
+  assert.equal(params.get("side"), "SELL");
+  assert.equal(params.get("positionSide"), "LONG");
+  assert.equal(params.get("quantity"), "0.004");
+  assert.ok(app.logs.some(line => line.includes("order_max_hold_close_response") && line.includes("FILLED")));
+});
+
+test("an existing position expires after restart even with new entries disabled", async t => {
+  const { app, draft } = await executionFixture(t);
+  const { data: open } = await app.submit(draft);
+  assert.equal(open.protection.state, "active");
+
+  const restarted = await start(t, { SIGNAL_ORDER_EXECUTE: "false" });
+  for (const [key, value] of app.objects) restarted.objects.set(key, value);
+  restarted.state.orders = app.state.orders;
+  restarted.state.positions = app.state.positions;
+  restarted.state.clock = NOW + 8 * 24 * hour;
+  await restarted.recover();
+
+  assert.equal(expiryOrders(restarted).length, 1);
+  const history = restarted.calls.find(call => call.path === "/fapi/v1/userTrades");
+  assert.ok(Number(history.params.get("startTime")) <= NOW);
+  assert.ok(Number(history.params.get("endTime")) >= NOW);
+  assert.equal(history.params.has("orderId"), false);
 });
 
 test("live research enables both pending entries and protects confirmed live fills", async t => {

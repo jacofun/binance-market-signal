@@ -1,7 +1,7 @@
 import { AppError, exceptionChain } from "./errors.js";
 import { digest, object, ORDER_ID, type OrderConfig, type OrderPlan } from "./order-auth.js";
 import type { ExchangeOrder, OrderExchange, PositionSide, ProtectionLeg } from "./order-binance.js";
-import { assertQuote, DECIMAL, orderOption, type OrderOption, type Quote, type TradingRules } from "./order-rules.js";
+import { assertQuote, DECIMAL, decimalUnits, orderOption, type OrderOption, type Quote, type TradingRules } from "./order-rules.js";
 import type { OrderStore } from "./order-oss.js";
 import { closedTradeOutcome, type TradeResultLog } from "./trade-result-log.js";
 import { enqueueTradeReconciliation } from "./trade-reconcile-queue.js";
@@ -142,6 +142,79 @@ export function makeProtectedExecution(config: OrderConfig, store: OrderStore, e
     report({ event: "order_protection_attempts_exhausted", ...context(intent), leg });
     return null;
   }
+  const closeAttemptPath = (intent: Intent, index: number) => `${path(intent)}/max-hold-close-${index}.json`;
+  async function latestCloseAttempt(intent: Intent) {
+    // Claims are immutable and consecutive. Locate the last one without
+    // listing the bucket or reading every attempt after a lengthy outage.
+    let index = 0;
+    let claim = await store.read(closeAttemptPath(intent, index));
+    if (claim === null) return null;
+    let end = 1;
+    while (true) {
+      const next = await store.read(closeAttemptPath(intent, end));
+      if (next === null) break;
+      index = end;
+      claim = next;
+      end *= 2;
+    }
+    while (end - index > 1) {
+      const mid = Math.floor((index + end) / 2);
+      const next = await store.read(closeAttemptPath(intent, mid));
+      if (next === null) end = mid;
+      else { index = mid; claim = next; }
+    }
+    if (!object(claim) || typeof claim.at !== "number" || !Number.isSafeInteger(claim.at) || claim.at <= 0 ||
+      typeof claim.quantity !== "string" || !DECIMAL.test(claim.quantity) || Number(claim.quantity) <= 0) {
+      throw new AppError("ORDER_RECOVERY_STATE", "到期平仓恢复记录格式无效。", 503);
+    }
+    return { index, at: claim.at, quantity: claim.quantity };
+  }
+  const closeId = (intent: Intent, attempt: number) => `msx${digest(`${intent.clientId}/${attempt}`).slice(0, 30)}`;
+  async function closeExpiredPosition(intent: Intent, entry: ExchangeOrder, maxQty: string, until: number) {
+    if (now() + 8500 >= until) return;
+    const fillPath = `${path(intent)}/first-entry-fill.json`;
+    const cached = await store.read(fillPath);
+    const orderId = entry.childOrderId ?? entry.orderId;
+    const from = intent.openingUntil - recoverySlotMs;
+    const firstFill = cached === null && orderId ? await exchange.firstEntryFill(intent.side, orderId, from) :
+      object(cached) && cached.orderId === orderId ? cached.at : null;
+    if (typeof firstFill !== "number" || !Number.isSafeInteger(firstFill) || firstFill < from || firstFill > now()) {
+      throw new AppError("ORDER_FIRST_FILL_UNVERIFIED", "暂无法核实开仓首次成交时间。", 502);
+    }
+    if (cached === null) await store.create(fillPath, { orderId, at: firstFill });
+    const expiresAt = firstFill + config.maxHoldMs;
+    if (now() < expiresAt) return;
+
+    const prior = await latestCloseAttempt(intent);
+    let remainingLimit = decimalUnits(maxQty);
+    if (prior) {
+      if (now() - prior.at < retryMs) return;
+      const previous = await exchange.findMarketClose(intent.side, prior.quantity, closeId(intent, prior.index));
+      if (previous) {
+        if (!hasFinalFill(previous)) return;
+        // Position risk can lag behind the order query. Wait for it to show
+        // the already executed reduction before submitting another close.
+        remainingLimit = decimalUnits(prior.quantity) - decimalUnits(previous.executedQty!);
+      } else {
+        remainingLimit = decimalUnits(prior.quantity);
+      }
+    }
+    if (now() + 8500 >= until) return;
+    const quantity = await exchange.position(intent.side, maxQty);
+    const remaining = decimalUnits(quantity);
+    if (remaining === 0n || remaining > remainingLimit) return;
+    const index = prior ? prior.index + 1 : 0;
+    const at = now();
+    if (at + 4000 >= until || !await store.create(closeAttemptPath(intent, index), { at, quantity })) return;
+    // The claim precedes the request and the signed timestamp fences a late
+    // worker. A timeout is queried by client ID on the next recovery tick.
+    if (now() - at >= 3000 || now() + 4000 >= until) return;
+    const closeClientId = closeId(intent, index);
+    report({ event: "order_max_hold_close_requested", ...context(intent), closeClientId, firstFill, expiresAt, quantity });
+    const close = await exchange.closeMarket(intent.side, quantity, closeClientId, at);
+    report({ event: "order_max_hold_close_response", ...context(intent), closeClientId,
+      exchangeStatus: close.exchangeStatus, executedQty: close.executedQty });
+  }
   async function settle(intent: Intent, entry: ExchangeOrder, openedInRequest: boolean, until: number) {
     const terminal = hasFinalFill(entry);
     if (entry.state === "rejected" || (terminal && Number(entry.executedQty) === 0)) {
@@ -153,7 +226,7 @@ export function makeProtectedExecution(config: OrderConfig, store: OrderStore, e
       throw new AppError("ORDER_POSITION_MISMATCH", "币安回报的 BTCUSDT 成交量超出本次开仓计划。", 409);
     }
     const maxQty = entry.executedQty!;
-    if (!openedInRequest && await exchange.position(intent.side, maxQty) === 0) {
+    if (!openedInRequest && Number(await exchange.position(intent.side, maxQty)) === 0) {
       if (!terminal) return result(intent, protectedStatus(intent, "pending"), entry);
       // Do not cancel a sibling while a closing order is triggering, or while
       // the opening request could still be completing on another instance.
@@ -167,6 +240,13 @@ export function makeProtectedExecution(config: OrderConfig, store: OrderStore, e
       }
       if (found.some(status => status !== null && status !== "NEW" && !terminalProtection.has(status))) {
         return result(intent, protectedStatus(intent, "attention", found[0], found[1]), entry);
+      }
+      const close = await latestCloseAttempt(intent);
+      if (close) {
+        const order = await exchange.findMarketClose(intent.side, close.quantity, closeId(intent, close.index));
+        if (now() - close.at < retryMs || order && !hasFinalFill(order)) {
+          return result(intent, protectedStatus(intent, "attention", found[0], found[1]), entry);
+        }
       }
       if (now() + 3500 >= until) return result(intent, protectedStatus(intent, "attention"), entry);
       await Promise.all(legs.filter((_, index) => found[index] === "NEW").map(leg => exchange.cancelProtection(legId(intent, leg))));
@@ -187,6 +267,10 @@ export function makeProtectedExecution(config: OrderConfig, store: OrderStore, e
     }
     const state = stop === "NEW" && target === "NEW" && (intent.kind === "market" || terminal) ? "active" : "attention";
     if (state === "attention") report({ event: "order_protection_requires_attention", ...context(intent), stop, target });
+    if (!openedInRequest && terminal) {
+      try { await closeExpiredPosition(intent, entry, maxQty, until); }
+      catch (error) { report({ event: "order_max_hold_close_failed", ...context(intent), ...detailedError(error) }); }
+    }
     return result(intent, protectedStatus(intent, state, stop, target), entry);
   }
   async function reconcileEntry(intent: Intent, entry: ExchangeOrder, until: number) {
