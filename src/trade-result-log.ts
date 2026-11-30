@@ -27,7 +27,8 @@ interface Outcome {
   execution?: {
     mode: "demo" | "live"; clientId: string; requestedQty: string; entryState: ExchangeOrder["state"];
     orderKind: "market" | "limit" | "conditional"; positionSide: PositionSide; stopLossPrice: string; takeProfitPrice: string;
-    submission?: { issuedAt: number; referencePrice: string; timeInForce?: "IOC"; triggerPrice?: string };
+    submission?: { issuedAt: number; referencePrice: string; timeInForce?: "IOC"; triggerPrice?: string;
+      priceImprovement?: { mark: string; limit: number } };
     exchangeStatus?: string; childStatus?: string; exchangeCode?: number; executedQty?: string; avgEntryPrice?: string;
     entryUpdatedAt?: number; protection: string; stopStatus: string | null; targetStatus: string | null;
   };

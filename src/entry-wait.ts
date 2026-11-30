@@ -5,13 +5,14 @@ import { loadConfig, type Env } from "./config.js";
 import { AppError, publicError } from "./errors.js";
 import { limited } from "./http.js";
 import { closedCandleBoundary, INTERVAL_MS, RestMarketDataProvider } from "./market.js";
-import { minimumM2RewardToRisk } from "./m2-order.js";
+import { betterEntryQuoteLimit, minimumM2RewardToRisk } from "./m2-order.js";
 import { evaluateProposal } from "./model.js";
 import { autoOrderBase, digest, loadOrderConfig, object, ORDER_ID } from "./order-auth.js";
 import { makeOrderExchange } from "./order-binance.js";
 import { makeProtectedExecution } from "./order-execution.js";
 import { makeOrderStore } from "./order-oss.js";
 import { loadAnalysisArchiveConfig } from "./oss-config.js";
+import { hourlyAtr, swingStructureZones } from "./research.js";
 import { readAutomaticExecution, type TradeResultLog } from "./trade-result-log.js";
 import type { Proposal } from "./types.js";
 
@@ -25,7 +26,8 @@ const scanMs = INTERVAL_MS["5m"];
 type Store = ReturnType<typeof makeOrderStore>;
 type Analysis = Awaited<ReturnType<typeof analyze>>;
 type Wait = { analysisId: string; candleClosedAt: number; createdAt: number; waitUntil: number; base: string;
-  account?: string; structure?: "swing"; proposal: Proposal & { entry: NonNullable<Proposal["entry"]>; stopLoss: number; direction: "long" | "short" } };
+  account?: string; structure?: "swing"; betterQuoteLimit?: number;
+  proposal: Proposal & { entry: NonNullable<Proposal["entry"]>; stopLoss: number; direction: "long" | "short" } };
 type FinishReason = "target_touched" | "stop_touched" | "stop_or_target_touched" | "wait_expired" | "structure_invalid" | "execution_disabled";
 const prefix = "records/entry-waits/v1";
 const jobPath = (candle: number) => `${prefix}/jobs/${candle}.json`;
@@ -60,8 +62,12 @@ async function readWait(store: Store, candle: number): Promise<Wait | null> {
   }
   const wait = value as unknown as Wait;
   const { entry, stopLoss, direction, targets } = wait.proposal;
+  const { betterQuoteLimit } = wait;
+  const long = direction === "long";
   const target = targets[0]!.price;
-  if (entry.min > entry.max || (direction === "long" ? stopLoss >= entry.min || target <= entry.max :
+  const validImprovement = betterQuoteLimit === undefined || Number.isFinite(betterQuoteLimit) && (long ?
+    stopLoss < betterQuoteLimit && betterQuoteLimit < entry.min : entry.max < betterQuoteLimit && betterQuoteLimit < stopLoss);
+  if (!validImprovement || entry.min > entry.max || (long ? stopLoss >= entry.min || target <= entry.max :
     target >= entry.min || stopLoss <= entry.max)) {
     throw new AppError("ENTRY_WAIT_RECORD_INVALID", "等待入场记录的价位关系无效。", 503);
   }
@@ -85,8 +91,9 @@ export async function retainEntryWait(store: Store, env: Env, now: () => number,
   if (result.status !== "watch") return null;
   const createdAt = result.timing.completedAt;
   const account = orderBase && env.BINANCE_API_KEY?.trim() ? accountBinding(env) : undefined;
+  const betterQuoteLimit = result.m2Order.keyFeatures.betterQuoteLimit;
   const wait = { schemaVersion: 1, analysisId: result.analysisId, candleClosedAt, createdAt, waitUntil: createdAt + waitMs, base, structure: "swing",
-    account, proposal: { ...proposal, status: "candidate", entry, stopLoss, direction } };
+    account, betterQuoteLimit, proposal: { ...proposal, status: "candidate", entry, stopLoss, direction } };
   if (!await store.create(jobPath(candleClosedAt), wait)) throw new AppError("ENTRY_WAIT_EXISTS", "该收盘时段已有等待方案。", 409);
   return { state: "waiting" as const, waitUntil: wait.waitUntil, analysisId: wait.analysisId };
 }
@@ -224,9 +231,14 @@ export async function runEntryRecheck(options: { env: Env; now: () => number; re
       makeOrderExchange(settings, now, orderRequest), now, report, tradeResults);
     const id = wait.analysisId;
     const side = direction === "long" ? 1 : -1;
+    const entryZone = wait.betterQuoteLimit === undefined ? undefined :
+      swingStructureZones(snapshot).find(zone => zone.id === wait.proposal.research.entryZoneId);
+    const freshLimit = entryZone && betterEntryQuoteLimit(direction, entry, stopLoss, entryZone, hourlyAtr(snapshot), snapshot.tickSize);
+    const betterQuoteLimit = freshLimit !== undefined && wait.betterQuoteLimit !== undefined ?
+      (direction === "long" ? Math.max(freshLimit, wait.betterQuoteLimit) : Math.min(freshLimit, wait.betterQuoteLimit)) : undefined;
     const result = await execution.submitAutomatic({ id, owner: digest("owner"), status: "candidate", direction,
       min: entry.min, max: entry.max, stop: stopLoss, target: targets[0]!.price, mark: quote.price, expiresAt: wait.waitUntil,
-      decisionSource: "deterministic" }, deadline, async (latest, option) => {
+      decisionSource: "deterministic", betterQuoteLimit }, deadline, async (latest, option) => {
       const lateHit = await checkPath(Number(latest.mark), latest.markTime);
       if (lateHit) { await resolve(wait, lateHit); throw new AppError(lateHit, "等待方案已触及失效价位。", 409); }
       const price = Number(option.price);

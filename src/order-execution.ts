@@ -70,7 +70,8 @@ export function makeProtectedExecution(config: OrderConfig, store: OrderStore, e
     const execution = { mode: config.mode, clientId: intent.clientId, requestedQty: intent.quantity,
       orderKind: intent.kind, positionSide: intent.side, stopLossPrice: intent.stop, takeProfitPrice: intent.target,
       ...(submitted ? { submission: { issuedAt: submitted.issuedAt, referencePrice: submitted.option.price,
-        timeInForce: submitted.option.timeInForce, triggerPrice: submitted.option.triggerPrice } } : {}),
+        timeInForce: submitted.option.timeInForce, triggerPrice: submitted.option.triggerPrice,
+        priceImprovement: submitted.option.priceImprovement } } : {}),
       entryState: outcome.state, executedQty, avgEntryPrice: avgPrice, exchangeStatus, childStatus, exchangeCode,
       entryUpdatedAt: updatedAt, protection: protection.state, stopStatus: protection.stop.exchangeStatus,
       targetStatus: protection.target.exchangeStatus };

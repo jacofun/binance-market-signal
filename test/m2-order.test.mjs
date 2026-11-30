@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { evaluateM1Trigger } from "../build/m1-trigger.js";
-import { deterministicProposal, generateM2Order } from "../build/m2-order.js";
+import { betterEntryQuoteLimit, deterministicProposal, generateM2Order } from "../build/m2-order.js";
 import { evaluateProposal, validateProposal } from "../build/model.js";
 import { m2Snapshot, snapshot } from "./fixtures.mjs";
 
 const hourly = market => market.frames.find(frame => frame.interval === "1h");
 const short = market => market.frames.find(frame => frame.interval === "15m");
+
+test("M2 only offers an execution tolerance on the favorable side and inside valid structure", () => {
+  const support = { lower: 58961.88, upper: 59208.82, kind: "support", status: "active" };
+  const entry = { min: 59023, max: 59063.3 };
+  assert.equal(betterEntryQuoteLimit("long", entry, 58781.2, support, 483.496, 0.1), 59013.4);
+  assert.equal(betterEntryQuoteLimit("long", entry, 58781.2, { ...support, lower: 59020.01 }, 483.496, 0.1), 59020.1);
+  assert.equal(betterEntryQuoteLimit("long", entry, 58781.2, { ...support, lower: entry.min }, 483.496, 0.1), undefined);
+  assert.equal(betterEntryQuoteLimit("long", entry, 58781.2, { ...support, status: "broken" }, 483.496, 0.1), undefined);
+  const resistance = { lower: 9980, upper: 10030, kind: "resistance", status: "active" };
+  assert.equal(betterEntryQuoteLimit("short", { min: 9990, max: 10010 }, 10060, resistance, 100, 0.1), 10012);
+});
 
 test("deterministic long order uses structural zones, tick-aligned prices and the adverse entry for R", () => {
   const market = m2Snapshot();

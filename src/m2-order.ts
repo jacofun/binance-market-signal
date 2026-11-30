@@ -2,15 +2,16 @@ import type { M1Result } from "./m1-trigger.js";
 import { tickPriceRange } from "./price-grid.js";
 import { effectiveKind } from "./price-zones.js";
 import { blockingTargetObstacle, hourlyAtr, swingStructureZones, zoneUsable } from "./research.js";
-import type { Proposal, Snapshot, Style, TriggerInterval } from "./types.js";
+import type { PriceZone, Proposal, Snapshot, Style, TriggerInterval } from "./types.js";
 
 export const DETERMINISTIC_VERSION = "deterministic-m1-m2-v4-swing";
-export const DETERMINISTIC_5M_VERSION = "deterministic-m1-m2-v4-swing-5m";
+export const DETERMINISTIC_5M_VERSION = "deterministic-m1-m2-v5-swing-5m";
 export const minimumM2RewardToRisk = 1.5;
 const thresholds = {
   referenceHalfWidthAtr: 0.15,
   stopBufferAtr: 0.15,
   minStopDistanceAtr: 0.5,
+  betterEntryToleranceAtr: 0.02,
   maxRiskAtr: 2,
   maxEntryZoneDistanceAtr: 1,
   minFirstTargetR: minimumM2RewardToRisk,
@@ -29,7 +30,23 @@ export interface M2Order {
   keyFeatures: {
     style: Style; asOf: number; markPrice: number; tickSize: number; atr1h: number; rvol20: number; triggerInterval: TriggerInterval;
     entryZoneId: string; stopZoneId: string; worstEntryPrice: number; riskDistance: number;
+    betterQuoteLimit?: number;
   };
+}
+
+export function betterEntryQuoteLimit(direction: M2Order["direction"], entry: M2Order["entryRange"],
+  stop: number, zone: PriceZone, atr: number, tickSize: number) {
+  const long = direction === "long";
+  if (!Number.isFinite(atr) || atr <= 0 || !zoneUsable(zone) ||
+    effectiveKind(zone) !== (long ? "support" : "resistance")) return undefined;
+  const edge = long ? entry.min : entry.max;
+  const tolerance = thresholds.betterEntryToleranceAtr * atr;
+  const minRisk = (thresholds.minStopDistanceAtr - thresholds.betterEntryToleranceAtr) * atr;
+  const range = long ?
+    tickPriceRange(Math.max(zone.lower, edge - tolerance, stop + minRisk), edge, tickSize) :
+    tickPriceRange(edge, Math.min(zone.upper, edge + tolerance, stop - minRisk), tickSize);
+  const limit = long ? range?.min : range?.max;
+  return limit !== edge ? limit : undefined;
 }
 
 export function generateM2Order(snapshot: Snapshot, m1Result: M1Result, style?: string,
@@ -130,11 +147,13 @@ export function generateM2Order(snapshot: Snapshot, m1Result: M1Result, style?: 
   if (!first || !entryRange) return reject(targetZones.length ? "对向关键区内没有符合价格步长的止盈价位。" : "没有位于盈利方向的有效对向关键区，无法设置止盈。");
   const worstEntryPrice = long ? entryRange.max : entryRange.min;
   const riskDistance = (worstEntryPrice - stopLoss) * side;
+  const betterQuoteLimit = triggerInterval === "5m" ? betterEntryQuoteLimit(direction, entryRange, stopLoss, zone, atr, tickSize) : undefined;
   return {
     direction, entryRange, stopLoss, takeProfits, riskReward: first.rMultiple,
     reasons: ["m1_triggered", "entry_in_confirmed_zone", "stop_beyond_zone", "targets_at_confirmed_zones"],
     keyFeatures: { style: signal.style, asOf: snapshot.asOf, markPrice, tickSize, atr1h: atr, rvol20, triggerInterval,
-      entryZoneId: zone.id, stopZoneId: zone.id, worstEntryPrice, riskDistance },
+      entryZoneId: zone.id, stopZoneId: zone.id, worstEntryPrice, riskDistance,
+      ...(betterQuoteLimit !== undefined ? { betterQuoteLimit } : {}) },
   };
 }
 
@@ -154,7 +173,11 @@ export function deterministicProposal(snapshot: Snapshot, trigger: M1Result, ord
     researchHorizon: 4,
   };
   if (!order) {
-    const summary = trigger.triggered ? (rejection ? `M2 未生成方案。${rejection}` : "M1 已触发，当前价格结构未形成符合 M2 条件的方案。") : "M1 未达到触发条件。";
+    const confirmation = trigger.keyFeatures.reversalConfirmation?.state;
+    let summary = "M1 未达到触发条件。";
+    if (trigger.triggered) summary = rejection ? `M2 未生成方案。${rejection}` : "M1 已触发，当前价格结构未形成符合 M2 条件的方案。";
+    else if (confirmation === "pending") summary = "M1 检测到急涨急跌后的反转形态，等待后续 5 分钟收盘确认。";
+    else if (confirmation === "invalidated") summary = "M1 反转形态在收盘确认前已失效。";
     return { status: trigger.triggered ? "watch" : "none", direction: null, title: "规则分析暂无交易方案", summary,
       entry: null, stopLoss: null, targets: [], triggerConditions: [], invalidationConditions: [], evidence: [],
       counterarguments: [], validForSeconds: thresholds.validForSeconds, research };

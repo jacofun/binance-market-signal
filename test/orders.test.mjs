@@ -328,6 +328,34 @@ test("order quantity is the greatest permitted multiple of minimum order size wi
   assert.match(orderOption("market", plan, quote, rules, { maxRisk: 0.59 }, false, "0.006"), /已确认的数量/);
 });
 
+test("better execution quotes are restricted to deterministic IOC, an in-range mark, and the same risk checks", () => {
+  const quote = { mark: "59042.32", bid: "59015.3", ask: "59015.4", bidQty: "1", askQty: "1" };
+  const lot = { min: "0.001", max: "20", step: "0.001" };
+  const rules = { kinds: ["MARKET", "LIMIT"], times: ["IOC"], lot, marketLot: lot,
+    price: { min: "1", max: "1000000", step: "0.1" }, notional: "5", multiplierUp: "1.1", multiplierDown: "0.9" };
+  const plan = { status: "candidate", decisionSource: "deterministic", direction: "long", min: 59023, max: 59063.3,
+    stop: 58781.2, target: 59486.6, betterQuoteLimit: 59013.4 };
+  const ioc = (q, p = plan, maxRisk = 1) => orderOption("limit", p, q, rules, { maxRisk }, true);
+  const option = ioc(quote);
+  assert.equal(option.price, "59015.4");
+  assert.equal(option.quantity, "0.004");
+  assert.deepEqual(option.priceImprovement, { mark: "59042.32", limit: 59013.4 });
+  assert.match(ioc({ ...quote, ask: "59013.3" }), /预计入场价格/);
+  assert.match(ioc({ ...quote, ask: "59063.4" }), /预计入场价格/);
+  assert.match(ioc({ ...quote, mark: "59022.9" }), /标记价/);
+  assert.match(ioc({ ...quote, ask: "59015.42" }), /交易所步长/);
+  assert.match(ioc(quote, { ...plan, target: 59200 }), /1.5R/);
+  assert.match(ioc(quote, plan, 0.2), /最小数量/);
+  assert.match(ioc(quote, { ...plan, decisionSource: undefined }), /预计入场价格/);
+  assert.match(orderOption("market", plan, quote, rules, { maxRisk: 1 }), /预计入场价格/);
+
+  const short = { ...plan, direction: "short", min: 9990, max: 10010, stop: 10060, target: 9800, betterQuoteLimit: 10012 };
+  const shortQuote = { ...quote, mark: "10000", bid: "10012", ask: "10012.1" };
+  assert.equal(ioc(shortQuote, short).price, "10012");
+  assert.match(ioc({ ...shortQuote, bid: "10012.1" }, short), /预计入场价格/);
+  assert.match(ioc({ ...shortQuote, bid: "9989.9" }, short), /预计入场价格/);
+});
+
 test("legacy accepted, uncertain and rejected records remain readable only by their owner", async t => {
   const app = await start(t);
   const preview = await app.preview();

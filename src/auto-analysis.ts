@@ -232,7 +232,8 @@ export async function runAutoAnalysis(requestId: string, triggeredAt: number, op
       const orderRequest = options.orderRequest;
       const execution = makeProtectedExecution(settings, makeOrderStore(settings, now, orderRequest),
         makeOrderExchange(settings, now, orderRequest), now, event => logger.info(JSON.stringify({ ...ids, ...event })), tradeResults);
-      const order = await execution.submitAutomatic(plan, options.orderDeadline);
+      const betterQuoteLimit = result.m2Order?.keyFeatures.betterQuoteLimit;
+      const order = await execution.submitAutomatic({ ...plan, betterQuoteLimit }, options.orderDeadline);
       return { status: order.state, clientId: order.clientId, protection: order.protection.state,
         exchangeStatus: order.exchangeStatus, executedQty: order.executedQty, exchangeCode: order.exchangeCode, code: order.reason };
     } catch (error) {

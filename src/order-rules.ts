@@ -1,4 +1,5 @@
 import { AppError } from "./errors.js";
+import { minimumM2RewardToRisk } from "./m2-order.js";
 import type { OrderConfig, OrderPlan } from "./order-auth.js";
 
 export type OrderKind = "market" | "limit" | "conditional";
@@ -13,6 +14,7 @@ export interface TradingRules {
 export interface OrderOption {
   kind: OrderKind; price: string; quantity: string; timeInForce?: "IOC"; triggerPrice?: string;
   stopLossPrice: string; takeProfitPrice: string; risk: number; notional: number;
+  priceImprovement?: { mark: string; limit: number };
 }
 export const DECIMAL = /^\d{1,16}(?:\.\d{1,12})?$/;
 // Normalize to exchange decimal units to keep filter checks exact.
@@ -118,7 +120,20 @@ export function orderOption(kind: OrderKind, plan: OrderPlan, quote: Quote, rule
   if (!exitsOnSides) return "止盈和止损须位于预计入场价的两侧，且符合开仓方向。";
   if (!onGrid(stopLossPrice, rules.price) || !onGrid(takeProfitPrice, rules.price)) return "止盈或止损价格不符合交易所价格步长与上下限。";
   if (!rules.kinds.includes(TYPES[kind]) || (!market && !rules.times.includes(immediate ? "IOC" : conditional ? "GTC" : "GTX"))) return "交易所未开放此委托类型。";
-  if (reference < plan.min || reference > plan.max) return `预计入场价格 ${reference} 超出研究入场区 ${plan.min}–${plan.max}。`;
+  let priceImprovement: OrderOption["priceImprovement"];
+  if (reference < plan.min || reference > plan.max) {
+    const limit = plan.betterQuoteLimit;
+    const favorable = limit !== undefined && Number.isFinite(limit) &&
+      (buy ? limit <= reference && reference < plan.min : plan.max < reference && reference <= limit);
+    if (!immediate || kind !== "limit" || plan.decisionSource !== "deterministic" || !favorable || drift(reference, mark) > allowedDrift) {
+      return `预计入场价格 ${reference} 超出研究入场区 ${plan.min}–${plan.max}。`;
+    }
+    const riskDistance = Math.abs(reference - plan.stop);
+    if (Math.abs(plan.target - reference) + 1e-9 < minimumM2RewardToRisk * riskDistance) {
+      return "对手价对应的预计盈亏比低于 1.5R。";
+    }
+    priceImprovement = { mark: quote.mark, limit };
+  }
   if (crossing && (mark < plan.min || mark > plan.max)) return `标记价 ${mark} 超出研究入场区 ${plan.min}–${plan.max}。`;
   if (kind === "limit" && !immediate && (buy ? reference >= higher : reference <= lower)) return "限价已经跨过对手价，无法提交只挂单委托。";
   if (conditional && (triggerPrice !== price || (buy ? Number(triggerPrice) <= mark : Number(triggerPrice) >= mark))) return "标记价格已到达或越过条件触发价。";
@@ -136,5 +151,6 @@ export function orderOption(kind: OrderKind, plan: OrderPlan, quote: Quote, rule
   const checkedNotional = market ? mark * quantity : notional;
   if (checkedNotional + 1e-9 < Number(rules.notional)) return `委托名义金额 ${checkedNotional.toFixed(4)} USDT，低于交易所最低要求 ${rules.notional} USDT。`;
   if (risk > config.maxRisk + 1e-9) return `按研究失效价估算的价差风险 ${risk.toFixed(6)} USDT，超过配置上限 ${config.maxRisk} USDT。`;
-  return { kind, price, quantity: sized, ...(immediate ? { timeInForce: "IOC" as const } : {}), ...(triggerPrice ? { triggerPrice } : {}), stopLossPrice, takeProfitPrice, risk, notional };
+  return { kind, price, quantity: sized, ...(immediate ? { timeInForce: "IOC" as const } : {}), ...(triggerPrice ? { triggerPrice } : {}),
+    ...(priceImprovement ? { priceImprovement } : {}), stopLossPrice, takeProfitPrice, risk, notional };
 }
