@@ -40,11 +40,7 @@ def target_from_yaml(path):
             raise ValueError()
         if props["timeout"] != 120 or props["cpu"] != 0.35 or props["memorySize"] != 512 or props["diskSize"] != 10240:
             raise ValueError()
-        if not re.fullmatch(r"(?:[0-9]|[1-5][0-9]) \*/(?:[1-9]|[1-5][0-9]) \* \* \* \*", props["analysisCron"]):
-            raise ValueError()
-        if not re.fullmatch(r"(?:[0-9]|[1-5][0-9]) \* \* \* \* \*", props["entryRecheckCron"]):
-            raise ValueError()
-        if not re.fullmatch(r"(?:[0-9]|[1-5][0-9]) \*/(?:[1-9]|[1-5][0-9]) \* \* \* \*", props["reconciliationCron"]):
+        if props["analysisCron"] != "30 2 0 * * *":
             raise ValueError()
         return props
     except (KeyError, TypeError, ValueError, AttributeError):
@@ -59,7 +55,7 @@ def load_zip(path):
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             names = archive.namelist()
-            required = {"bootstrap", "server.js", "index.js", "package.json", "build/server.js", "build/auth.js", "build/model.js", "build/version.js"}
+            required = {"bootstrap", "server.js", "index.js", "package.json", "build/server.js", "build/auth.js", "build/locked-tight-gate.js", "build/version.js"}
             if not required.issubset(names) or len(names) != len(set(names)):
                 raise DeployError("ZIP layout or dependencies are invalid.")
             if any(name.startswith("/") or ".." in Path(name).parts or
@@ -114,8 +110,6 @@ def preflight(client, target):
         raise DeployError("Expected existing resources: 0.35 vCPU, 512 MB memory, 10240 MB disk; stopped before writing.")
     if str((current.environment_variables or {}).get("PORT", "9000")) != "9000":
         raise DeployError("Existing PORT environment variable must be 9000; stopped before writing.")
-    if (current.environment_variables or {}).get("MARKET_DATA_MODE", "rest") != "rest":
-        raise DeployError("FC deployment expects MARKET_DATA_MODE=rest; deploy continuous collection on a resident host.")
     custom = copy.deepcopy(current.custom_runtime_config) or models.CustomRuntimeConfig()
     if custom.port not in (None, 9000):
         raise DeployError("Existing custom runtime must listen on port 9000; stopped before writing.")
@@ -256,12 +250,6 @@ def main():
     result["analysisSchedule"] = sync_analysis_schedule(client, target)
     if result["analysisSchedule"] != "verified":
         print(f"::warning title=Analysis schedule::Check binance-market-analysis in FC ({result['analysisSchedule']}).")
-    result["entryRecheckSchedule"] = sync_analysis_schedule(client, target, "market-entry-recheck", "entryRecheckCron")
-    if result["entryRecheckSchedule"] != "verified":
-        print(f"::warning title=Entry recheck schedule::Check market-entry-recheck in FC ({result['entryRecheckSchedule']}).")
-    result["reconciliationSchedule"] = sync_analysis_schedule(client, target, "market-trade-reconcile", "reconciliationCron")
-    if result["reconciliationSchedule"] != "verified":
-        print(f"::warning title=Trade reconciliation schedule::Check market-trade-reconcile in FC ({result['reconciliationSchedule']}).")
     (root / "dist/deploy-result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))
     if os.environ.get("GITHUB_STEP_SUMMARY"):

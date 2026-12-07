@@ -9,7 +9,6 @@
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node --max-old-space-size=256 server.js",
-    "collector": "MARKET_DATA_MODE=websocket node --max-old-space-size=256 server.js",
     "package": "npm run build && python3 scripts/package.py",
     "token": "node scripts/issue-token.mjs"
   },
