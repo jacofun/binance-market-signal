@@ -19,6 +19,5 @@ resources:
         args: []
         port: 9000
       code: ./dist/binance-market-signal.zip
-      analysisCron: "5 */5 * * * *"
-      entryRecheckCron: "15 * * * * *"
-      reconciliationCron: "45 */5 * * * *"
+      # 00:02:30 UTC, shortly after the 00:01 UTC daily spot rebalance.
+      analysisCron: "30 2 0 * * *"

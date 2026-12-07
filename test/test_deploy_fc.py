@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 import tempfile
 import zipfile
 
@@ -35,7 +35,7 @@ class FakeClient:
         return SimpleNamespace(body=models.Function(
             runtime=self.runtime, cpu=0.35, memory_size=512, disk_size=10240, timeout=120 if self.request else 60,
             custom_runtime_config=custom, layers=["existing-node24-layer"], role="preserved-role", internet_access=True,
-            environment_variables={} if self.drift and self.request else {"DASHSCOPE_API_KEY": "private-value", "PATH": "/opt/nodejs24/bin:/usr/bin"},
+            environment_variables={} if self.drift and self.request else {"BINANCE_API_SECRET": "private-value", "PATH": "/opt/nodejs24/bin:/usr/bin"},
             code_checksum=self.request.body.code.checksum if self.request else "old", code_size=200,
             state="Failed" if self.failed and self.request else "Active", last_update_status="Successful"))
 
@@ -100,7 +100,7 @@ class DeployTests(unittest.TestCase):
             path = Path(folder) / "test.zip"
             def write(extra):
                 with zipfile.ZipFile(path, "w") as archive:
-                    for name in ["bootstrap", "server.js", "index.js", "package.json", "build/server.js", "build/auth.js", "build/model.js", "build/version.js"] + extra:
+                    for name in ["bootstrap", "server.js", "index.js", "package.json", "build/server.js", "build/auth.js", "build/locked-tight-gate.js", "build/version.js"] + extra:
                         archive.writestr(name, "test")
             write([])
             self.assertTrue(module.load_zip(path))
@@ -126,7 +126,7 @@ class DeployTests(unittest.TestCase):
     def test_analysis_timer_update_preserves_payload_and_enabled_state(self):
         for enabled in (True, False):
             before = {"cronExpression": "5 */15 * * * *", "payload": "custom", "enable": enabled}
-            after = {**before, "cronExpression": "5 */5 * * * *"}
+            after = {**before, "cronExpression": "30 2 0 * * *"}
             client = SimpleNamespace()
             responses = [SimpleNamespace(body=SimpleNamespace(trigger_type="timer", trigger_config=json.dumps(config)))
                          for config in (before, after)]
@@ -143,17 +143,6 @@ class DeployTests(unittest.TestCase):
              patch.object(client, "update_trigger", create=True) as update:
             self.assertEqual(module.sync_analysis_schedule(client, self.target), "unverified_PermissionError")
             update.assert_not_called()
-
-    def test_entry_recheck_schedule_updates_only_the_named_timer(self):
-        before = {"cronExpression": "5 * * * * *", "enable": True}
-        after = {**before, "cronExpression": "15 * * * * *"}
-        responses = [SimpleNamespace(body=SimpleNamespace(trigger_type="timer", trigger_config=json.dumps(config)))
-                     for config in (before, after)]
-        client = SimpleNamespace(get_trigger=Mock(side_effect=responses), update_trigger=Mock())
-        self.assertEqual(module.sync_analysis_schedule(client, self.target, "market-entry-recheck", "entryRecheckCron"), "verified")
-        client.get_trigger.assert_called_with("binance-market-signal", "market-entry-recheck")
-        self.assertEqual(json.loads(client.update_trigger.call_args.args[2].body.trigger_config), after)
-
 
 if __name__ == "__main__":
     unittest.main()
